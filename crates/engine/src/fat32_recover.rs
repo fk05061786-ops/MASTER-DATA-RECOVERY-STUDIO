@@ -89,6 +89,19 @@ fn read_fat_entry(dev: &dyn ReadOnlyDevice, g: &Geometry, c: u32) -> Result<u32,
     Ok(u32::from_le_bytes(b) & 0x0FFF_FFFF)
 }
 
+/// Read one whole cluster. Used for directory walking.
+pub fn read_cluster(
+    dev: &dyn ReadOnlyDevice,
+    bs: &Fat32BootSector,
+    c: u32,
+) -> Result<Vec<u8>, RecoverError> {
+    let g = geometry(bs)?;
+    let off = cluster_offset(&g, c)?;
+    let mut buf = vec![0u8; g.cluster_bytes as usize];
+    dev.read_at(off, &mut buf)?;
+    Ok(buf)
+}
+
 /// Follow the FAT chain from `first`. Bounded by the number of clusters in the volume.
 pub fn follow_chain(
     dev: &dyn ReadOnlyDevice,
