@@ -99,14 +99,21 @@ pub struct FileDevice {
 
 impl FileDevice {
     pub fn open(path: &std::path::Path) -> Result<Self, DeviceError> {
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .read(true)
             .open(path)
             .map_err(|e| DeviceError::Io(e.to_string()))?;
-        let size = file
+        let mut size = file
             .metadata()
             .map_err(|e| DeviceError::Io(e.to_string()))?
             .len();
+        if size == 0 {
+            // Block devices report st_size=0; seek to end for the real capacity.
+            use std::io::{Seek, SeekFrom};
+            size = file
+                .seek(SeekFrom::End(0))
+                .map_err(|e| DeviceError::Io(e.to_string()))?;
+        }
         Ok(Self { file, size })
     }
 }
@@ -156,6 +163,50 @@ impl ReadOnlyDevice for FileDevice {
     }
 }
 
+/// Read-only view into `[offset, offset+len)` of another device (one partition on a disk).
+pub struct WindowDevice {
+    inner: Box<dyn ReadOnlyDevice>,
+    offset: u64,
+    len: u64,
+}
+
+impl WindowDevice {
+    pub fn new(inner: Box<dyn ReadOnlyDevice>, offset: u64, len: u64) -> Result<Self, DeviceError> {
+        let end = offset
+            .checked_add(len)
+            .ok_or(DeviceError::OutOfRange { offset, len: 0 })?;
+        if end > inner.size() {
+            return Err(DeviceError::Io(format!(
+                "partition window {offset}..{end} exceeds device size {}",
+                inner.size()
+            )));
+        }
+        Ok(Self { inner, offset, len })
+    }
+}
+
+impl ReadOnlyDevice for WindowDevice {
+    fn size(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(DeviceError::OutOfRange {
+                offset,
+                len: buf.len(),
+            })?;
+        if end > self.len {
+            return Err(DeviceError::OutOfRange {
+                offset,
+                len: buf.len(),
+            });
+        }
+        self.inner.read_at(self.offset + offset, buf)
+    }
+}
+
 #[cfg(test)]
 mod file_tests {
     use super::*;
@@ -171,5 +222,24 @@ mod file_tests {
         assert_eq!(b, [30, 40]);
         assert!(d.read_at(3, &mut b).is_err());
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn window_device_reads_slice_and_bounds() {
+        let inner = MemoryDevice::new(vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        let w = WindowDevice::new(Box::new(inner), 2, 4).unwrap();
+        assert_eq!(w.size(), 4);
+        let mut b = [0u8; 2];
+        w.read_at(0, &mut b).unwrap();
+        assert_eq!(b, [2, 3]);
+        w.read_at(2, &mut b).unwrap();
+        assert_eq!(b, [4, 5]);
+        assert!(w.read_at(3, &mut b).is_err());
+    }
+
+    #[test]
+    fn window_rejects_beyond_inner() {
+        let inner = MemoryDevice::new(vec![0; 4]);
+        assert!(WindowDevice::new(Box::new(inner), 2, 4).is_err());
     }
 }

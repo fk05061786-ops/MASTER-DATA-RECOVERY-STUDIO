@@ -113,6 +113,78 @@ pub fn is_partition_of(part: &str, disk: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// Resolved open target for a discovery id (whole disk or a partition window).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceSelection {
+    WholeDisk {
+        disk_id: String,
+    },
+    Partition {
+        disk_id: String,
+        offset: u64,
+        len: u64,
+    },
+}
+
+/// Map a physical disk id to the OS device path (`/dev/sda`, `\\.\PhysicalDrive0`).
+pub fn disk_device_path(disk_id: &str) -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        std::path::PathBuf::from(format!(r"\\.\{disk_id}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::path::PathBuf::from(format!("/dev/{disk_id}"))
+    }
+}
+
+/// Resolve a `list` id to a whole-disk or partition window. Partition wins on id clash.
+pub fn resolve_device_id(disc: &Discovery, id: &str) -> Result<DeviceSelection, String> {
+    if let Some(p) = disc.partitions.iter().find(|p| p.id == id) {
+        let offset = p.start_offset_bytes.ok_or_else(|| {
+            format!("partition '{id}' has no start offset (cannot open a window)")
+        })?;
+        let len = p
+            .capacity_bytes
+            .ok_or_else(|| format!("partition '{id}' has no capacity (cannot open a window)"))?;
+        return Ok(DeviceSelection::Partition {
+            disk_id: p.parent_id.clone(),
+            offset,
+            len,
+        });
+    }
+    if disc.physical_disks.iter().any(|d| d.id == id) {
+        return Ok(DeviceSelection::WholeDisk {
+            disk_id: id.to_string(),
+        });
+    }
+    Err(format!(
+        "unknown device id '{id}' (run `mdrs-cli list` to see ids)"
+    ))
+}
+
+/// Open a selection read-only. `open_disk` maps disk id -> device (injectable for tests).
+pub fn open_selection(
+    sel: &DeviceSelection,
+    open_disk: &dyn Fn(&str) -> Result<crate::FileDevice, crate::DeviceError>,
+) -> Result<Box<dyn crate::ReadOnlyDevice>, crate::DeviceError> {
+    match sel {
+        DeviceSelection::WholeDisk { disk_id } => Ok(Box::new(open_disk(disk_id)?)),
+        DeviceSelection::Partition {
+            disk_id,
+            offset,
+            len,
+        } => {
+            let inner = open_disk(disk_id)?;
+            Ok(Box::new(crate::WindowDevice::new(
+                Box::new(inner),
+                *offset,
+                *len,
+            )?))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +220,98 @@ mod tests {
         let d = Discovery::default();
         assert!(d.physical_disks.is_empty());
         assert!(d.partitions.is_empty());
+    }
+
+    fn sample_disc() -> Discovery {
+        Discovery {
+            physical_disks: vec![PhysicalDisk {
+                id: "sda".into(),
+                model: None,
+                serial: None,
+                capacity_bytes: Some(1000),
+                removable: None,
+                read_only: None,
+            }],
+            partitions: vec![Partition {
+                id: "sda1".into(),
+                parent_id: "sda".into(),
+                capacity_bytes: Some(400),
+                start_offset_bytes: Some(100),
+                partition_number: Some(1),
+                partition_type: None,
+                label: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn resolve_disk_and_partition_ids() {
+        let d = sample_disc();
+        assert_eq!(
+            resolve_device_id(&d, "sda").unwrap(),
+            DeviceSelection::WholeDisk {
+                disk_id: "sda".into()
+            }
+        );
+        assert_eq!(
+            resolve_device_id(&d, "sda1").unwrap(),
+            DeviceSelection::Partition {
+                disk_id: "sda".into(),
+                offset: 100,
+                len: 400
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_unknown_id_is_error() {
+        let d = sample_disc();
+        let err = resolve_device_id(&d, "sdb").unwrap_err();
+        assert!(err.contains("unknown device id"), "{err}");
+    }
+
+    #[test]
+    fn resolve_partition_missing_geometry_is_error() {
+        let mut d = sample_disc();
+        d.partitions[0].start_offset_bytes = None;
+        let err = resolve_device_id(&d, "sda1").unwrap_err();
+        assert!(err.contains("no start offset"), "{err}");
+    }
+
+    #[test]
+    fn open_partition_windows_parent_disk() {
+        use crate::FileDevice;
+        let d = sample_disc();
+        let sel = resolve_device_id(&d, "sda1").unwrap();
+        let tmp = std::env::temp_dir().join(format!("mdrs-open-sel-{}", std::process::id()));
+        std::fs::write(&tmp, vec![7u8; 500]).unwrap();
+        let dev = open_selection(&sel, &|_| FileDevice::open(&tmp)).unwrap();
+        assert_eq!(dev.size(), 400);
+        let mut b = [0u8; 1];
+        dev.read_at(0, &mut b).unwrap();
+        assert_eq!(b[0], 7);
+        std::fs::remove_file(&tmp).ok();
+    }
+
+    #[test]
+    fn open_selection_propagates_open_error() {
+        use crate::DeviceError;
+        let d = sample_disc();
+        let sel = resolve_device_id(&d, "sda").unwrap();
+        let err = match open_selection(&sel, &|_| Err(DeviceError::Io("Permission denied".into())))
+        {
+            Ok(_) => panic!("expected open failure"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, crate::DeviceError::Io(m) if m.contains("Permission denied")));
+    }
+
+    #[test]
+    fn disk_device_path_platform_shape() {
+        let p = disk_device_path("sda");
+        #[cfg(target_os = "windows")]
+        assert_eq!(p, std::path::PathBuf::from(r"\\.\sda"));
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(p, std::path::PathBuf::from("/dev/sda"));
     }
 }

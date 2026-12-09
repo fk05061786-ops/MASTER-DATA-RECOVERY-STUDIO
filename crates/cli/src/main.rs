@@ -22,7 +22,47 @@ fn do_scan(image: &str) -> ExitCode {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    match scan(&dev, &bs) {
+    scan_and_print(&dev, &bs)
+}
+
+fn open_device(id: &str) -> Result<(Box<dyn mdrs_ports::ReadOnlyDevice>, Fat32BootSector), String> {
+    let disc = mdrs_ports::discovery::discover().map_err(|e| {
+        format!("discovery failed: {e} (proot/containers may block /sys and /proc)")
+    })?;
+    let sel = mdrs_ports::discovery::resolve_device_id(&disc, id)?;
+    let dev = mdrs_ports::discovery::open_selection(&sel, &|disk_id| {
+        mdrs_ports::FileDevice::open(&mdrs_ports::discovery::disk_device_path(disk_id))
+    })
+    .map_err(|e| {
+        let path = match &sel {
+            mdrs_ports::discovery::DeviceSelection::WholeDisk { disk_id } => {
+                mdrs_ports::discovery::disk_device_path(disk_id)
+                    .display()
+                    .to_string()
+            }
+            mdrs_ports::discovery::DeviceSelection::Partition { disk_id, .. } => {
+                mdrs_ports::discovery::disk_device_path(disk_id)
+                    .display()
+                    .to_string()
+            }
+        };
+        format!("cannot open {path} read-only: {e} (check permissions; never opens for write)")
+    })?;
+    let bs =
+        parse_boot_sector(dev.as_ref()).map_err(|e| format!("not a valid FAT32 volume: {e}"))?;
+    Ok((dev, bs))
+}
+
+fn do_scan_device(id: &str) -> ExitCode {
+    let (dev, bs) = match open_device(id) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    scan_and_print(dev.as_ref(), &bs)
+}
+
+fn scan_and_print(dev: &dyn mdrs_ports::ReadOnlyDevice, bs: &Fat32BootSector) -> ExitCode {
+    match scan(dev, bs) {
         Ok(list) => {
             for r in &list {
                 let tag = match r.confidence {
@@ -160,10 +200,11 @@ fn main() -> ExitCode {
     match (a.get(1).map(String::as_str), a.len()) {
         (Some("list"), 2) => do_list(),
         (Some("scan"), 3) => do_scan(&a[2]),
+        (Some("scan"), 4) if a[2] == "--device" => do_scan_device(&a[3]),
         (Some("recover"), 5) => do_recover(&a[2], &a[3], &a[4]),
         _ => {
             eprintln!(
-                "usage:\n  mdrs-cli list\n  mdrs-cli scan <image>\n  mdrs-cli recover <image> <path-from-scan> <output-file>"
+                "usage:\n  mdrs-cli list\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>"
             );
             ExitCode::from(2)
         }

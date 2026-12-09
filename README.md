@@ -5,13 +5,15 @@ Independent data recovery engine in Rust (early development).
 Safety rules: sources are opened read-only; recovery output must be a
 separate, non-existing file; recovered deleted files are never claimed verified.
 
-Crates: `ports` (read-only device), `engine` (FAT32 incl. long file names),
-`cli` (scan/recover).
+Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names),
+`cli` (list/scan/recover).
 
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test
+    cargo run -p mdrs-cli -- list
     cargo run -p mdrs-cli -- scan <image>
+    cargo run -p mdrs-cli -- scan --device <id-from-list>
     cargo run -p mdrs-cli -- recover <image> <path-from-scan> <output-file>
 
 CI: `.github/workflows/ci.yml` runs fmt, clippy `-D warnings`, and tests on
