@@ -50,7 +50,8 @@ impl Walker<'_> {
             if e.name_83 == "." || e.name_83 == ".." {
                 continue;
             }
-            let path = format!("{prefix}/{}", e.name_83);
+            let name = e.long_name.as_deref().unwrap_or(&e.name_83);
+            let path = format!("{prefix}/{name}");
             if e.is_dir && !e.is_deleted {
                 if e.first_cluster >= 2 {
                     // A broken subdirectory must not abort the whole scan.
