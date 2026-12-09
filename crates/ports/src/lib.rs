@@ -115,7 +115,6 @@ impl ReadOnlyDevice for FileDevice {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
-        use std::os::unix::fs::FileExt;
         let end = offset
             .checked_add(buf.len() as u64)
             .ok_or(DeviceError::OutOfRange {
@@ -128,9 +127,30 @@ impl ReadOnlyDevice for FileDevice {
                 len: buf.len(),
             });
         }
-        self.file
-            .read_exact_at(buf, offset)
-            .map_err(|e| DeviceError::Io(e.to_string()))
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file
+                .read_exact_at(buf, offset)
+                .map_err(|e| DeviceError::Io(e.to_string()))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            // seek_read may return fewer bytes than requested; loop until filled.
+            let mut done = 0usize;
+            while done < buf.len() {
+                let n = self
+                    .file
+                    .seek_read(&mut buf[done..], offset + done as u64)
+                    .map_err(|e| DeviceError::Io(e.to_string()))?;
+                if n == 0 {
+                    return Err(DeviceError::Io("unexpected end of file".into()));
+                }
+                done += n;
+            }
+            Ok(())
+        }
     }
 }
 
