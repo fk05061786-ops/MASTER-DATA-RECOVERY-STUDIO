@@ -88,3 +88,66 @@ mod tests {
         assert!(d.read_at(u64::MAX, &mut b).is_err());
     }
 }
+
+/// Read-only file/image-backed device. The file is opened with read access only.
+pub struct FileDevice {
+    file: std::fs::File,
+    size: u64,
+}
+
+impl FileDevice {
+    pub fn open(path: &std::path::Path) -> Result<Self, DeviceError> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| DeviceError::Io(e.to_string()))?;
+        let size = file
+            .metadata()
+            .map_err(|e| DeviceError::Io(e.to_string()))?
+            .len();
+        Ok(Self { file, size })
+    }
+}
+
+impl ReadOnlyDevice for FileDevice {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), DeviceError> {
+        use std::os::unix::fs::FileExt;
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(DeviceError::OutOfRange {
+                offset,
+                len: buf.len(),
+            })?;
+        if end > self.size {
+            return Err(DeviceError::OutOfRange {
+                offset,
+                len: buf.len(),
+            });
+        }
+        self.file
+            .read_exact_at(buf, offset)
+            .map_err(|e| DeviceError::Io(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn file_device_reads_and_bounds() {
+        let p = std::env::temp_dir().join("mdrs_filedev_test.img");
+        std::fs::write(&p, [10u8, 20, 30, 40]).unwrap();
+        let d = FileDevice::open(&p).unwrap();
+        assert_eq!(d.size(), 4);
+        let mut b = [0u8; 2];
+        d.read_at(2, &mut b).unwrap();
+        assert_eq!(b, [30, 40]);
+        assert!(d.read_at(3, &mut b).is_err());
+        std::fs::remove_file(&p).ok();
+    }
+}
