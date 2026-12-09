@@ -1,6 +1,7 @@
 use mdrs_engine::fat32::{parse_boot_sector, Fat32BootSector};
 use mdrs_engine::fat32_recover::{recover_deleted_contiguous_guess, recover_live};
 use mdrs_engine::fat32_scan::{scan, Confidence};
+use mdrs_engine::fs_detect::detect_filesystem;
 use mdrs_ports::discovery::{self, DeviceSelection};
 use mdrs_ports::{FileDevice, ReadOnlyDevice};
 use std::ffi::OsStr;
@@ -73,6 +74,19 @@ fn scan_and_print(dev: &dyn ReadOnlyDevice, bs: &Fat32BootSector) -> ExitCode {
         }
         Err(e) => fail(&format!("scan failed: {e}")),
     }
+}
+
+fn do_detect(image: &str) -> ExitCode {
+    let dev = match FileDevice::open(Path::new(image)) {
+        Ok(d) => d,
+        Err(e) => return fail(&format!("cannot open image: {e}")),
+    };
+    let mut b = [0u8; 512];
+    if let Err(e) = dev.read_at(0, &mut b) {
+        return fail(&format!("cannot read boot sector: {e}"));
+    }
+    println!("{}", detect_filesystem(&b));
+    ExitCode::SUCCESS
 }
 
 fn do_scan(image: &str) -> ExitCode {
@@ -257,13 +271,14 @@ fn main() -> ExitCode {
     let a: Vec<String> = std::env::args().collect();
     match (a.get(1).map(String::as_str), a.len()) {
         (Some("list"), 2) => do_list(),
+        (Some("detect"), 3) => do_detect(&a[2]),
         (Some("scan"), 3) => do_scan(&a[2]),
         (Some("scan"), 4) if a[2] == "--device" => do_scan_device(&a[3]),
         (Some("recover"), 5) => do_recover(&a[2], &a[3], &a[4]),
         (Some("recover"), 6) if a[2] == "--device" => do_recover_device(&a[3], &a[4], &a[5]),
         _ => {
             eprintln!(
-                "usage:\n  mdrs-cli list\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file>"
+                "usage:\n  mdrs-cli list\n  mdrs-cli detect <image>\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file>"
             );
             ExitCode::from(2)
         }
