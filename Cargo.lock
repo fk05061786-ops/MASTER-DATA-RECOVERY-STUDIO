@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "mdrs-cli"
+version = "0.1.0"
+dependencies = [
+ "mdrs-engine",
+ "mdrs-ports",
+]
+
+[[package]]
 name = "mdrs-engine"
 version = "0.1.0"
 dependencies = [

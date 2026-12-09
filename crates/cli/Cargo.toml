@@ -1,0 +1,9 @@
+[package]
+name = "mdrs-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+mdrs-ports = { path = "../ports" }
+mdrs-engine = { path = "../engine" }
