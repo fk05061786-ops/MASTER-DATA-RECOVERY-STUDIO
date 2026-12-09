@@ -104,13 +104,67 @@ fn do_recover(image: &str, path: &str, out_path: &str) -> ExitCode {
     }
 }
 
+fn opt_str(v: &Option<String>) -> String {
+    v.clone().unwrap_or_else(|| "?".into())
+}
+
+fn opt_num(v: &Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
+}
+
+fn do_list() -> ExitCode {
+    let d = match mdrs_ports::discovery::discover() {
+        Ok(d) => d,
+        Err(e) => return fail(&format!("discovery failed: {e}")),
+    };
+    if d.physical_disks.is_empty() {
+        println!("no block devices discovered (missing sysfs/proc, or access denied)");
+        return ExitCode::SUCCESS;
+    }
+    for disk in &d.physical_disks {
+        println!(
+            "DISK {}  model={}  serial={}  capacity={}  removable={}  ro={}",
+            disk.id,
+            opt_str(&disk.model),
+            opt_str(&disk.serial),
+            opt_num(&disk.capacity_bytes),
+            disk.removable
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "?".into()),
+            disk.read_only
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "?".into()),
+        );
+    }
+    for p in &d.partitions {
+        println!(
+            "  PART {}  parent={}  capacity={}  start={}  type={}  label={}",
+            p.id,
+            p.parent_id,
+            opt_num(&p.capacity_bytes),
+            opt_num(&p.start_offset_bytes),
+            opt_str(&p.partition_type),
+            opt_str(&p.label),
+        );
+    }
+    println!(
+        "{} disks, {} partitions",
+        d.physical_disks.len(),
+        d.partitions.len()
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let a: Vec<String> = std::env::args().collect();
     match (a.get(1).map(String::as_str), a.len()) {
+        (Some("list"), 2) => do_list(),
         (Some("scan"), 3) => do_scan(&a[2]),
         (Some("recover"), 5) => do_recover(&a[2], &a[3], &a[4]),
         _ => {
-            eprintln!("usage:\n  mdrs-cli scan <image>\n  mdrs-cli recover <image> <path-from-scan> <output-file>");
+            eprintln!(
+                "usage:\n  mdrs-cli list\n  mdrs-cli scan <image>\n  mdrs-cli recover <image> <path-from-scan> <output-file>"
+            );
             ExitCode::from(2)
         }
     }

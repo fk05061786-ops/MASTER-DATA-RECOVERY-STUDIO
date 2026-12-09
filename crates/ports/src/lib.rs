@@ -1,6 +1,8 @@
 //! Ports: the engine only talks to storage through these traits.
 //! There is deliberately NO write method anywhere in this crate.
 
+pub mod discovery;
+
 use std::fmt;
 
 #[derive(Debug, PartialEq, Eq)]
