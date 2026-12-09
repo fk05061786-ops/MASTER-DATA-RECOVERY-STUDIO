@@ -1,9 +1,11 @@
 use mdrs_engine::fat32::{parse_boot_sector, Fat32BootSector};
 use mdrs_engine::fat32_recover::{recover_deleted_contiguous_guess, recover_live};
 use mdrs_engine::fat32_scan::{scan, Confidence};
-use mdrs_ports::FileDevice;
+use mdrs_ports::discovery::{self, DeviceSelection};
+use mdrs_ports::{FileDevice, ReadOnlyDevice};
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn fail(msg: &str) -> ExitCode {
@@ -17,51 +19,43 @@ fn open(image: &str) -> Result<(FileDevice, Fat32BootSector), String> {
     Ok((dev, bs))
 }
 
-fn do_scan(image: &str) -> ExitCode {
-    let (dev, bs) = match open(image) {
-        Ok(x) => x,
-        Err(e) => return fail(&e),
-    };
-    scan_and_print(&dev, &bs)
+fn selection_sources(sel: &DeviceSelection, id: &str) -> Vec<PathBuf> {
+    match sel {
+        DeviceSelection::WholeDisk { disk_id } => vec![discovery::disk_device_path(disk_id)],
+        DeviceSelection::Partition { disk_id, .. } => vec![
+            discovery::disk_device_path(disk_id),
+            discovery::disk_device_path(id),
+        ],
+    }
 }
 
-fn open_device(id: &str) -> Result<(Box<dyn mdrs_ports::ReadOnlyDevice>, Fat32BootSector), String> {
-    let disc = mdrs_ports::discovery::discover().map_err(|e| {
+type OpenedDevice = (Box<dyn ReadOnlyDevice>, Fat32BootSector, Vec<PathBuf>);
+
+fn open_device(id: &str) -> Result<OpenedDevice, String> {
+    let disc = discovery::discover().map_err(|e| {
         format!("discovery failed: {e} (proot/containers may block /sys and /proc)")
     })?;
-    let sel = mdrs_ports::discovery::resolve_device_id(&disc, id)?;
-    let dev = mdrs_ports::discovery::open_selection(&sel, &|disk_id| {
-        mdrs_ports::FileDevice::open(&mdrs_ports::discovery::disk_device_path(disk_id))
+    let sel = discovery::resolve_device_id(&disc, id)?;
+    let sources = selection_sources(&sel, id);
+    let dev = discovery::open_selection(&sel, &|disk_id| {
+        FileDevice::open(&discovery::disk_device_path(disk_id))
     })
     .map_err(|e| {
-        let path = match &sel {
-            mdrs_ports::discovery::DeviceSelection::WholeDisk { disk_id } => {
-                mdrs_ports::discovery::disk_device_path(disk_id)
-                    .display()
-                    .to_string()
-            }
-            mdrs_ports::discovery::DeviceSelection::Partition { disk_id, .. } => {
-                mdrs_ports::discovery::disk_device_path(disk_id)
-                    .display()
-                    .to_string()
-            }
-        };
-        format!("cannot open {path} read-only: {e} (check permissions; never opens for write)")
+        let path = discovery::disk_device_path(match &sel {
+            DeviceSelection::WholeDisk { disk_id } => disk_id.as_str(),
+            DeviceSelection::Partition { disk_id, .. } => disk_id.as_str(),
+        });
+        format!(
+            "cannot open {} read-only: {e} (check permissions; never opens for write)",
+            path.display()
+        )
     })?;
     let bs =
         parse_boot_sector(dev.as_ref()).map_err(|e| format!("not a valid FAT32 volume: {e}"))?;
-    Ok((dev, bs))
+    Ok((dev, bs, sources))
 }
 
-fn do_scan_device(id: &str) -> ExitCode {
-    let (dev, bs) = match open_device(id) {
-        Ok(x) => x,
-        Err(e) => return fail(&e),
-    };
-    scan_and_print(dev.as_ref(), &bs)
-}
-
-fn scan_and_print(dev: &dyn mdrs_ports::ReadOnlyDevice, bs: &Fat32BootSector) -> ExitCode {
+fn scan_and_print(dev: &dyn ReadOnlyDevice, bs: &Fat32BootSector) -> ExitCode {
     match scan(dev, bs) {
         Ok(list) => {
             for r in &list {
@@ -81,66 +75,130 @@ fn scan_and_print(dev: &dyn mdrs_ports::ReadOnlyDevice, bs: &Fat32BootSector) ->
     }
 }
 
-fn do_recover(image: &str, path: &str, out_path: &str) -> ExitCode {
-    let src = match std::fs::canonicalize(image) {
-        Ok(p) => p,
-        Err(e) => return fail(&format!("cannot resolve image: {e}")),
+fn do_scan(image: &str) -> ExitCode {
+    let (dev, bs) = match open(image) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
     };
+    scan_and_print(&dev, &bs)
+}
+
+fn do_scan_device(id: &str) -> ExitCode {
+    let (dev, bs, _) = match open_device(id) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    scan_and_print(dev.as_ref(), &bs)
+}
+
+fn output_dest(out_path: &str) -> Result<(PathBuf, std::ffi::OsString), String> {
     let out = Path::new(out_path);
     let out_dir = match out.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => Path::new(".").to_path_buf(),
     };
-    let out_dir = match std::fs::canonicalize(&out_dir) {
+    let out_dir =
+        std::fs::canonicalize(&out_dir).map_err(|e| format!("output folder not usable: {e}"))?;
+    let out_name = out
+        .file_name()
+        .ok_or_else(|| "output path has no file name".to_string())?
+        .to_os_string();
+    Ok((out_dir, out_name))
+}
+
+fn ensure_no_conflict(
+    sources: &[PathBuf],
+    out_dir: &Path,
+    out_name: &OsStr,
+    source_kind: &str,
+) -> Result<(), String> {
+    let full = out_dir.join(out_name);
+    for src in sources {
+        if full == *src || out_dir.starts_with(src) {
+            return Err(format!(
+                "refusing: output conflicts with the source {source_kind}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn recover_entry(
+    dev: &dyn ReadOnlyDevice,
+    bs: &Fat32BootSector,
+    path: &str,
+    out_dir: &Path,
+    out_name: &OsStr,
+    out_display: &str,
+) -> Result<(), String> {
+    let list = scan(dev, bs).map_err(|e| format!("scan failed: {e}"))?;
+    let entry = list
+        .iter()
+        .find(|r| r.path == path)
+        .ok_or_else(|| "path not found in scan (use the exact path from scan)".to_string())?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_dir.join(out_name))
+        .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
+    let res = match entry.confidence {
+        Confidence::Live => recover_live(dev, bs, entry.first_cluster, entry.size, &mut f),
+        Confidence::BestEffortGuess => {
+            recover_deleted_contiguous_guess(dev, bs, entry.first_cluster, entry.size, &mut f)
+        }
+    };
+    match res {
+        Ok(n) if n == entry.size as u64 => {
+            println!("wrote {n} bytes to {out_display}");
+            if entry.confidence == Confidence::BestEffortGuess {
+                println!(
+                    "NOTE: deleted file, best-effort contiguous guess, NOT verified. Check the content yourself."
+                );
+            }
+            Ok(())
+        }
+        Ok(n) => Err(format!("size mismatch: wrote {n}, expected {}", entry.size)),
+        Err(e) => Err(format!("recover failed: {e}")),
+    }
+}
+
+fn do_recover(image: &str, path: &str, out_path: &str) -> ExitCode {
+    let src = match std::fs::canonicalize(image) {
         Ok(p) => p,
-        Err(e) => return fail(&format!("output folder not usable: {e}")),
+        Err(e) => return fail(&format!("cannot resolve image: {e}")),
     };
-    let out_name = match out.file_name() {
-        Some(n) => n,
-        None => return fail("output path has no file name"),
+    let (out_dir, out_name) = match output_dest(out_path) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
     };
-    if out_dir.join(out_name) == src || out_dir.starts_with(&src) {
-        return fail("refusing: output conflicts with the source image");
+    if let Err(e) = ensure_no_conflict(std::slice::from_ref(&src), &out_dir, &out_name, "image") {
+        return fail(&e);
     }
     let (dev, bs) = match open(image) {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    let list = match scan(&dev, &bs) {
-        Ok(l) => l,
-        Err(e) => return fail(&format!("scan failed: {e}")),
+    match recover_entry(&dev, &bs, path, &out_dir, &out_name, out_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e),
+    }
+}
+
+fn do_recover_device(id: &str, path: &str, out_path: &str) -> ExitCode {
+    let (dev, bs, sources) = match open_device(id) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
     };
-    let entry = match list.iter().find(|r| r.path == path) {
-        Some(r) => r,
-        None => return fail("path not found in scan (use the exact path from scan)"),
+    let (out_dir, out_name) = match output_dest(out_path) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
     };
-    let mut f = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(out_dir.join(out_name))
-    {
-        Ok(f) => f,
-        Err(e) => return fail(&format!("cannot create output (it must not exist): {e}")),
-    };
-    let res = match entry.confidence {
-        Confidence::Live => recover_live(&dev, &bs, entry.first_cluster, entry.size, &mut f),
-        Confidence::BestEffortGuess => {
-            recover_deleted_contiguous_guess(&dev, &bs, entry.first_cluster, entry.size, &mut f)
-        }
-    };
-    match res {
-        Ok(n) if n == entry.size as u64 => {
-            println!("wrote {n} bytes to {out_path}");
-            if entry.confidence == Confidence::BestEffortGuess {
-                println!("NOTE: deleted file, best-effort contiguous guess, NOT verified. Check the content yourself.");
-            }
-            ExitCode::SUCCESS
-        }
-        Ok(n) => fail(&format!(
-            "size mismatch: wrote {n}, expected {}",
-            entry.size
-        )),
-        Err(e) => fail(&format!("recover failed: {e}")),
+    if let Err(e) = ensure_no_conflict(&sources, &out_dir, &out_name, "device") {
+        return fail(&e);
+    }
+    match recover_entry(dev.as_ref(), &bs, path, &out_dir, &out_name, out_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e),
     }
 }
 
@@ -153,7 +211,7 @@ fn opt_num(v: &Option<u64>) -> String {
 }
 
 fn do_list() -> ExitCode {
-    let d = match mdrs_ports::discovery::discover() {
+    let d = match discovery::discover() {
         Ok(d) => d,
         Err(e) => return fail(&format!("discovery failed: {e}")),
     };
@@ -202,11 +260,125 @@ fn main() -> ExitCode {
         (Some("scan"), 3) => do_scan(&a[2]),
         (Some("scan"), 4) if a[2] == "--device" => do_scan_device(&a[3]),
         (Some("recover"), 5) => do_recover(&a[2], &a[3], &a[4]),
+        (Some("recover"), 6) if a[2] == "--device" => do_recover_device(&a[3], &a[4], &a[5]),
         _ => {
             eprintln!(
-                "usage:\n  mdrs-cli list\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>"
+                "usage:\n  mdrs-cli list\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file>"
             );
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdrs_ports::MemoryDevice;
+
+    const BPS: usize = 512;
+    const EOC: u32 = 0x0FFF_FFFF;
+
+    fn fat32_image_with_file() -> Vec<u8> {
+        let total = 100usize;
+        let mut v = vec![0u8; total * BPS];
+        v[11..13].copy_from_slice(&512u16.to_le_bytes());
+        v[13] = 1;
+        v[14..16].copy_from_slice(&32u16.to_le_bytes());
+        v[16] = 2;
+        v[32..36].copy_from_slice(&(total as u32).to_le_bytes());
+        v[36..40].copy_from_slice(&1u32.to_le_bytes());
+        v[44..48].copy_from_slice(&2u32.to_le_bytes());
+        v[82..90].copy_from_slice(b"FAT32   ");
+        v[510] = 0x55;
+        v[511] = 0xAA;
+        let fat_off = 32 * BPS;
+        for c in 2..=5u32 {
+            let o = fat_off + (c as usize) * 4;
+            v[o..o + 4].copy_from_slice(&EOC.to_le_bytes());
+        }
+        let root = 34 * BPS;
+        v[root..root + 11].copy_from_slice(b"LIVE    TXT");
+        v[root + 11] = 0x20;
+        v[root + 20..root + 22].copy_from_slice(&((5u32 >> 16) as u16).to_le_bytes());
+        v[root + 26..root + 28].copy_from_slice(&((5u32 & 0xFFFF) as u16).to_le_bytes());
+        v[root + 28..root + 32].copy_from_slice(&5u32.to_le_bytes());
+        let data = 34 * BPS + (5 - 2) * BPS;
+        v[data..data + 5].copy_from_slice(b"hello");
+        v
+    }
+
+    #[test]
+    fn conflict_refuses_output_equal_to_source_image() {
+        let dir = std::env::temp_dir();
+        let src = dir.join("mdrs-conflict-src.img");
+        std::fs::write(&src, b"x").unwrap();
+        let src = std::fs::canonicalize(&src).unwrap();
+        let name = OsStr::new("mdrs-conflict-src.img");
+        let err = ensure_no_conflict(std::slice::from_ref(&src), &dir, name, "image").unwrap_err();
+        assert!(err.contains("conflicts with the source image"), "{err}");
+        std::fs::remove_file(&src).ok();
+    }
+
+    #[test]
+    fn conflict_refuses_output_equal_to_device_path() {
+        let dev = PathBuf::from("/dev/sda1");
+        let parent = PathBuf::from("/dev");
+        let err = ensure_no_conflict(
+            &[PathBuf::from("/dev/sda"), dev.clone()],
+            &parent,
+            OsStr::new("sda1"),
+            "device",
+        )
+        .unwrap_err();
+        assert!(err.contains("conflicts with the source device"), "{err}");
+    }
+
+    #[test]
+    fn conflict_allows_separate_destination() {
+        let dir = std::env::temp_dir();
+        let src = PathBuf::from("/dev/sda1");
+        ensure_no_conflict(&[src], &dir, OsStr::new("recovered.bin"), "device").unwrap();
+    }
+
+    #[test]
+    fn selection_sources_include_parent_and_partition_nodes() {
+        let sel = DeviceSelection::Partition {
+            disk_id: "sda".into(),
+            offset: 0,
+            len: 100,
+        };
+        let srcs = selection_sources(&sel, "sda1");
+        assert_eq!(srcs.len(), 2);
+        assert!(srcs[0].ends_with("sda"));
+        assert!(srcs[1].ends_with("sda1"));
+    }
+
+    #[test]
+    fn recover_entry_writes_live_file_via_create_new() {
+        let img = MemoryDevice::new(fat32_image_with_file());
+        let bs = parse_boot_sector(&img).unwrap();
+        let out_dir = std::env::temp_dir();
+        let name =
+            std::ffi::OsString::from(format!("mdrs-recover-entry-{}-out.bin", std::process::id()));
+        let _ = std::fs::remove_file(out_dir.join(&name));
+        recover_entry(&img, &bs, "/LIVE.TXT", &out_dir, &name, "test-out").unwrap();
+        let got = std::fs::read(out_dir.join(&name)).unwrap();
+        assert_eq!(got, b"hello");
+        let err = recover_entry(&img, &bs, "/LIVE.TXT", &out_dir, &name, "test-out").unwrap_err();
+        assert!(err.contains("must not exist"), "{err}");
+        std::fs::remove_file(out_dir.join(&name)).ok();
+    }
+
+    #[test]
+    fn recover_entry_missing_path_errors() {
+        let img = MemoryDevice::new(fat32_image_with_file());
+        let bs = parse_boot_sector(&img).unwrap();
+        let out_dir = std::env::temp_dir();
+        let name = std::ffi::OsString::from(format!(
+            "mdrs-recover-missing-{}-out.bin",
+            std::process::id()
+        ));
+        let err = recover_entry(&img, &bs, "/NOPE.TXT", &out_dir, &name, "x").unwrap_err();
+        assert!(err.contains("path not found"), "{err}");
     }
 }

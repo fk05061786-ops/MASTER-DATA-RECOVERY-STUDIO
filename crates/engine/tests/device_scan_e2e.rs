@@ -36,7 +36,7 @@ fn fat32_image_with_file() -> Vec<u8> {
     v[root + 11] = 0x20;
     v[root + 20..root + 22].copy_from_slice(&((5u32 >> 16) as u16).to_le_bytes());
     v[root + 26..root + 28].copy_from_slice(&((5u32 & 0xFFFF) as u16).to_le_bytes());
-    v[root + 28..root + 32].copy_from_slice(&100u32.to_le_bytes());
+    v[root + 28..root + 32].copy_from_slice(&5u32.to_le_bytes());
 
     let data = 34 * BPS + (5 - 2) * BPS;
     v[data..data + 5].copy_from_slice(b"hello");
@@ -137,6 +137,32 @@ fn open_error_surfaces_permission_style_failures() {
         DeviceError::Io(m) => assert!(m.contains("Permission denied"), "{m}"),
         other => panic!("expected Io, got {other:?}"),
     }
+}
+
+#[test]
+fn recover_through_partition_window_writes_live_bytes() {
+    use mdrs_engine::fat32_recover::recover_live;
+
+    let fat = fat32_image_with_file();
+    let pad = vec![0u8; 1024];
+    let mut disk = pad.clone();
+    disk.extend_from_slice(&fat);
+    let path = write_fixture("disk-recover.img", &disk);
+
+    let disc = synthetic_disc(fat.len() as u64, 1024);
+    let sel = resolve_device_id(&disc, "fakedisk0p1").unwrap();
+    let dev = open_selection(&sel, &open_fixture_for_disk(&path)).unwrap();
+    let bs = parse_boot_sector(dev.as_ref()).unwrap();
+    let list = scan(dev.as_ref(), &bs).unwrap();
+    let entry = list.iter().find(|r| r.path == "/LIVE.TXT").unwrap();
+    assert_eq!(entry.confidence, Confidence::Live);
+
+    let mut out = Vec::new();
+    let n = recover_live(dev.as_ref(), &bs, entry.first_cluster, entry.size, &mut out).unwrap();
+    assert_eq!(n, 5);
+    assert_eq!(out, b"hello");
+
+    std::fs::remove_file(&path).ok();
 }
 
 #[test]

@@ -15,6 +15,7 @@ Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file 
     cargo run -p mdrs-cli -- scan <image>
     cargo run -p mdrs-cli -- scan --device <id-from-list>
     cargo run -p mdrs-cli -- recover <image> <path-from-scan> <output-file>
+    cargo run -p mdrs-cli -- recover --device <id-from-list> <path-from-scan> <output-file>
 
 CI: `.github/workflows/ci.yml` runs fmt, clippy `-D warnings`, and tests on
 Linux and Windows runners. Status details: `docs/STATUS.md`.
