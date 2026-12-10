@@ -1,8 +1,9 @@
-//! exFAT cluster chain following. Input is untrusted.
+//! exFAT cluster chain following and content extraction. Input is untrusted.
 
 use crate::exfat::ExFatBootSector;
 use mdrs_ports::{DeviceError, ReadOnlyDevice};
 use std::fmt;
+use std::io::Write;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoverError {
@@ -11,6 +12,9 @@ pub enum RecoverError {
     InvalidCluster(u32),
     BadClusterInChain(u32),
     ChainLoop,
+    ChainTooShort,
+    SizeTooLarge,
+    Output(String),
 }
 
 impl fmt::Display for RecoverError {
@@ -21,6 +25,9 @@ impl fmt::Display for RecoverError {
             RecoverError::InvalidCluster(c) => write!(f, "invalid cluster {c}"),
             RecoverError::BadClusterInChain(c) => write!(f, "bad cluster marker after {c}"),
             RecoverError::ChainLoop => write!(f, "cluster chain loops or is too long"),
+            RecoverError::ChainTooShort => write!(f, "chain shorter than file size"),
+            RecoverError::SizeTooLarge => write!(f, "file size exceeds volume"),
+            RecoverError::Output(m) => write!(f, "output: {m}"),
         }
     }
 }
@@ -110,6 +117,79 @@ pub fn follow_chain(
     Ok(chain)
 }
 
+fn copy_clusters(
+    dev: &dyn ReadOnlyDevice,
+    g: &Geometry,
+    clusters: impl Iterator<Item = u32>,
+    size: u64,
+    out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    let mut buf = vec![0u8; g.cluster_bytes as usize];
+    let mut remaining = size;
+    for c in clusters {
+        if remaining == 0 {
+            break;
+        }
+        let n = remaining.min(g.cluster_bytes) as usize;
+        let off = cluster_offset(g, c)?;
+        dev.read_at(off, &mut buf[..n])?;
+        out.write_all(&buf[..n])
+            .map_err(|e| RecoverError::Output(e.to_string()))?;
+        remaining -= n as u64;
+    }
+    Ok(size - remaining)
+}
+
+/// Live file: follows the real FAT chain. Returns bytes written.
+pub fn recover_live(
+    dev: &dyn ReadOnlyDevice,
+    bs: &ExFatBootSector,
+    first: u32,
+    size: u64,
+    out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    if size == 0 {
+        return Ok(0);
+    }
+    let g = geometry(bs)?;
+    if size > g.cluster_count as u64 * g.cluster_bytes {
+        return Err(RecoverError::SizeTooLarge);
+    }
+    let chain = follow_chain(dev, bs, first)?;
+    let need = size.div_ceil(g.cluster_bytes);
+    if (chain.len() as u64) < need {
+        return Err(RecoverError::ChainTooShort);
+    }
+    copy_clusters(dev, &g, chain.into_iter(), size, out)
+}
+
+/// Deleted file: BEST EFFORT ONLY. The FAT chain is gone after deletion, so this
+/// assumes the clusters are contiguous. The result may be wrong if clusters were
+/// reused or the file was fragmented. It must never be reported as verified.
+pub fn recover_deleted_contiguous_guess(
+    dev: &dyn ReadOnlyDevice,
+    bs: &ExFatBootSector,
+    first: u32,
+    size: u64,
+    out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    if size == 0 {
+        return Ok(0);
+    }
+    let g = geometry(bs)?;
+    if size > g.cluster_count as u64 * g.cluster_bytes {
+        return Err(RecoverError::SizeTooLarge);
+    }
+    let need = size.div_ceil(g.cluster_bytes);
+    let last = (first as u64)
+        .checked_add(need - 1)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or(RecoverError::InvalidCluster(first))?;
+    cluster_offset(&g, first)?;
+    cluster_offset(&g, last)?;
+    copy_clusters(dev, &g, first..=last, size, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +224,10 @@ mod tests {
     fn set_fat(v: &mut [u8], c: usize, val: u32) {
         let o = 24 * BPS + c * 4;
         v[o..o + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn coff(c: usize) -> usize {
+        (25 + (c - 2)) * BPS
     }
 
     fn open(v: Vec<u8>) -> (MemoryDevice, ExFatBootSector) {
@@ -240,6 +324,114 @@ mod tests {
     }
 
     #[test]
+    fn recovers_fragmented_live_file() {
+        let mut v = image();
+        v[coff(3)..coff(3) + BPS].fill(b'A');
+        v[coff(5)..coff(5) + BPS].fill(b'B');
+        set_fat(&mut v, 3, 5);
+        set_fat(&mut v, 5, EOC);
+        let (dev, bs) = open(v);
+        let mut out = Vec::new();
+        let n = recover_live(&dev, &bs, 3, 600, &mut out).unwrap();
+        let mut expected = vec![b'A'; 512];
+        expected.extend(vec![b'B'; 88]);
+        assert_eq!(n, 600);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn recovers_deleted_contiguous_guess() {
+        let mut v = image();
+        for (i, b) in v[coff(10)..coff(10) + 1024].iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let expected = v[coff(10)..coff(10) + 700].to_vec();
+        let (dev, bs) = open(v);
+        let mut out = Vec::new();
+        let n = recover_deleted_contiguous_guess(&dev, &bs, 10, 700, &mut out).unwrap();
+        assert_eq!(n, 700);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn rejects_truncated_chain() {
+        let mut v = image();
+        set_fat(&mut v, 3, EOC);
+        let (dev, bs) = open(v);
+        let mut out = Vec::new();
+        assert_eq!(
+            recover_live(&dev, &bs, 3, 1000, &mut out),
+            Err(RecoverError::ChainTooShort)
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rejects_loop_and_bad_marker_during_recover() {
+        let mut v = image();
+        set_fat(&mut v, 3, 4);
+        set_fat(&mut v, 4, 3);
+        set_fat(&mut v, 6, 0x0FFF_FFF7);
+        let (dev, bs) = open(v);
+        let mut out = Vec::new();
+        assert_eq!(
+            recover_live(&dev, &bs, 3, 600, &mut out),
+            Err(RecoverError::ChainLoop)
+        );
+        assert_eq!(
+            recover_live(&dev, &bs, 6, 10, &mut out),
+            Err(RecoverError::BadClusterInChain(6))
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rejects_hostile_size() {
+        let (dev, bs) = open(image());
+        let mut out = Vec::new();
+        assert_eq!(
+            recover_live(&dev, &bs, 10, 10_000_000, &mut out),
+            Err(RecoverError::SizeTooLarge)
+        );
+        assert_eq!(
+            recover_deleted_contiguous_guess(&dev, &bs, 10, 10_000_000, &mut out),
+            Err(RecoverError::SizeTooLarge)
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn accepts_exact_volume_size_and_rejects_one_more() {
+        // Full volume chain: clusters 2..=51 (50 clusters),50 * 512 = 25600 bytes.
+        let mut v = image();
+        for c in 2..=50u32 {
+            set_fat(&mut v, c as usize, c + 1);
+        }
+        set_fat(&mut v, 51, EOC);
+        let (dev, bs) = open(v);
+        let mut out = Vec::new();
+        let n = recover_live(&dev, &bs, 2, 50 * 512, &mut out).unwrap();
+        assert_eq!(n, 50 * 512);
+        assert_eq!(out.len(), 50 * 512);
+        assert_eq!(
+            recover_live(&dev, &bs, 2, 50 * 512 + 1, &mut out),
+            Err(RecoverError::SizeTooLarge)
+        );
+    }
+
+    #[test]
+    fn zero_size_writes_nothing() {
+        let (dev, bs) = open(image());
+        let mut out = Vec::new();
+        assert_eq!(recover_live(&dev, &bs, 3, 0, &mut out), Ok(0));
+        assert_eq!(
+            recover_deleted_contiguous_guess(&dev, &bs, 3, 0, &mut out),
+            Ok(0)
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn random_fat_never_panics() {
         let mut v = image();
         let mut x: u64 = 0xDEAD_BEEF_CAFE_F00D;
@@ -252,6 +444,9 @@ mod tests {
         let (dev, bs) = open(v);
         for start in 0..200u32 {
             let _ = follow_chain(&dev, &bs, start);
+            let mut out = Vec::new();
+            let _ = recover_live(&dev, &bs, start, 5000, &mut out);
+            let _ = recover_deleted_contiguous_guess(&dev, &bs, start, 5000, &mut out);
         }
     }
 }

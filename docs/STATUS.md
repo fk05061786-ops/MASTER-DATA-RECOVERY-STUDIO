@@ -1,4 +1,4 @@
-# Status (milestone M3 in progress; FAT32 recovery + exFAT detection/parsing/scan)
+# Status (milestone M3 in progress; FAT32 + exFAT recovery, exFAT detection/parsing/scan)
 
 ## Verified (Linux ARM / Termux)
 - M1: FAT32 boot sector, directory entries, long file names (LFN), cluster chains, recursive scan
@@ -23,9 +23,15 @@
   live-dir recursion, depth cap (16) + entry cap (100_000), broken-subdir non-fatal,
   loop-safe via visited set; `ScanResult.size` widened to u64 for >4 GiB exFAT files
 - M3 Step 2: `mdrs-cli scan <image>` / `scan --device <id>` detect-then-dispatch
-  (fat32 vs exfat vs ntfs vs unknown); recover paths give clear
-  "exFAT recovery not yet implemented" message instead of parse failure
-- 79 engine + 25 ports + 6 engine E2E + 6 CLI unit + 3 CLI binary tests (119 total),
+  (fat32 vs exfat vs ntfs vs unknown)
+- M3 Step 3: exFAT file content recovery — `exfat_recover::recover_live` (chain walk)
+  + `recover_deleted_contiguous_guess` (best-effort, u64 sizes, hostile-size guards,
+  `ChainTooShort`/`SizeTooLarge` errors); CLI `recover` detects target FS via shared
+  `open_target()` and dispatches per-FS + per-confidence (exFAT arms use u64 size directly,
+  FAT32 arms keep the 4 GiB limit); deleted output still prints "NOT verified";
+  `recover --device` exFAT branch compile-verified only (discovery unavailable in proot),
+  its detect logic covered by `open_target` unit tests
+- 86 engine + 25 ports + 6 engine E2E + 10 CLI unit + 5 CLI binary tests (132 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
 - `cargo check --workspace --target x86_64-pc-windows-msvc` passes (compile-only)
@@ -35,12 +41,11 @@
   no git remote configured yet, so it has never run
 - Real physical-device open via `scan --device` / `recover --device`
   (proot EACCES on `/sys` and `/proc`; `/dev` nodes not available in this environment)
-- exFAT file content recovery (chain walk + dir scan done; recover output is Step 3)
 
 ## NOT verified / not done
 - Anything on Windows hardware or physical devices (no Windows build executed locally,
   no physical device access); cross-target check attempted separately if toolchain allows
-- exFAT recovery (detection, parsing, FAT chain walk, directory scan done; file output is Step 3), NTFS beyond detection
+- NTFS beyond detection
 - File carving, deep scan
 - Fragmented or overwritten deleted files (guess may be wrong)
 - exFAT upcase-table name hash (checksum_ok flag only; hash not verified)
