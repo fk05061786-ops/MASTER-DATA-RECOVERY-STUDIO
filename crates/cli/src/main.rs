@@ -1,7 +1,10 @@
+use mdrs_engine::exfat::parse_boot_sector as parse_exfat_boot_sector;
+use mdrs_engine::exfat_scan::scan as exfat_scan;
 use mdrs_engine::fat32::{parse_boot_sector, Fat32BootSector};
 use mdrs_engine::fat32_recover::{recover_deleted_contiguous_guess, recover_live};
 use mdrs_engine::fat32_scan::{scan, Confidence};
-use mdrs_engine::fs_detect::detect_filesystem;
+use mdrs_engine::fs_detect::{detect_filesystem, FilesystemKind};
+use mdrs_engine::scan_types::ScanResult;
 use mdrs_ports::discovery::{self, DeviceSelection};
 use mdrs_ports::{FileDevice, ReadOnlyDevice};
 use std::ffi::OsStr;
@@ -16,6 +19,19 @@ fn fail(msg: &str) -> ExitCode {
 
 fn open(image: &str) -> Result<(FileDevice, Fat32BootSector), String> {
     let dev = FileDevice::open(Path::new(image)).map_err(|e| format!("cannot open image: {e}"))?;
+    let mut b = [0u8; 512];
+    if dev.read_at(0, &mut b).is_ok() {
+        match detect_filesystem(&b) {
+            FilesystemKind::ExFat => {
+                return Err(
+                    "exFAT recovery not yet implemented (scan works; recover is M3 Step 3)".into(),
+                );
+            }
+            FilesystemKind::Ntfs => return Err("NTFS is not supported yet".into()),
+            FilesystemKind::Unknown => return Err("unknown filesystem".into()),
+            FilesystemKind::Fat32 => {}
+        }
+    }
     let bs = parse_boot_sector(&dev).map_err(|e| format!("not a valid FAT32 volume: {e}"))?;
     Ok((dev, bs))
 }
@@ -32,7 +48,7 @@ fn selection_sources(sel: &DeviceSelection, id: &str) -> Vec<PathBuf> {
 
 type OpenedDevice = (Box<dyn ReadOnlyDevice>, Fat32BootSector, Vec<PathBuf>);
 
-fn open_device(id: &str) -> Result<OpenedDevice, String> {
+fn open_device_raw(id: &str) -> Result<(Box<dyn ReadOnlyDevice>, Vec<PathBuf>), String> {
     let disc = discovery::discover().map_err(|e| {
         format!("discovery failed: {e} (proot/containers may block /sys and /proc)")
     })?;
@@ -51,28 +67,72 @@ fn open_device(id: &str) -> Result<OpenedDevice, String> {
             path.display()
         )
     })?;
+    Ok((dev, sources))
+}
+
+fn open_device(id: &str) -> Result<OpenedDevice, String> {
+    let (dev, sources) = open_device_raw(id)?;
+    let mut b = [0u8; 512];
+    if dev.read_at(0, &mut b).is_ok() {
+        match detect_filesystem(&b) {
+            FilesystemKind::ExFat => {
+                return Err(
+                    "exFAT recovery not yet implemented (scan works; recover is M3 Step 3)".into(),
+                );
+            }
+            FilesystemKind::Ntfs => return Err("NTFS is not supported yet".into()),
+            FilesystemKind::Unknown => return Err("unknown filesystem".into()),
+            FilesystemKind::Fat32 => {}
+        }
+    }
     let bs =
         parse_boot_sector(dev.as_ref()).map_err(|e| format!("not a valid FAT32 volume: {e}"))?;
     Ok((dev, bs, sources))
 }
 
-fn scan_and_print(dev: &dyn ReadOnlyDevice, bs: &Fat32BootSector) -> ExitCode {
-    match scan(dev, bs) {
-        Ok(list) => {
-            for r in &list {
-                let tag = match r.confidence {
-                    Confidence::Live => "LIVE",
-                    Confidence::BestEffortGuess => "DELETED (best-effort, unverified)",
-                };
-                println!(
-                    "{:>10}  cluster {:>6}  {}  {}",
-                    r.size, r.first_cluster, r.path, tag
-                );
+fn print_scan(list: &[ScanResult]) -> ExitCode {
+    for r in list {
+        let tag = match r.confidence {
+            Confidence::Live => "LIVE",
+            Confidence::BestEffortGuess => "DELETED (best-effort, unverified)",
+        };
+        println!(
+            "{:>10}  cluster {:>6}  {}  {}",
+            r.size, r.first_cluster, r.path, tag
+        );
+    }
+    println!("{} entries", list.len());
+    ExitCode::SUCCESS
+}
+
+fn scan_and_print(dev: &dyn ReadOnlyDevice) -> ExitCode {
+    let mut b = [0u8; 512];
+    if let Err(e) = dev.read_at(0, &mut b) {
+        return fail(&format!("cannot read boot sector: {e}"));
+    }
+    match detect_filesystem(&b) {
+        FilesystemKind::Fat32 => {
+            let bs = match parse_boot_sector(dev) {
+                Ok(bs) => bs,
+                Err(e) => return fail(&format!("not a valid FAT32 volume: {e}")),
+            };
+            match scan(dev, &bs) {
+                Ok(list) => print_scan(&list),
+                Err(e) => fail(&format!("scan failed: {e}")),
             }
-            println!("{} entries", list.len());
-            ExitCode::SUCCESS
         }
-        Err(e) => fail(&format!("scan failed: {e}")),
+        FilesystemKind::ExFat => {
+            let bs = match parse_exfat_boot_sector(dev) {
+                Ok(bs) => bs,
+                Err(e) => return fail(&format!("not a valid exFAT volume: {e}")),
+            };
+            match exfat_scan(dev, &bs) {
+                Ok(list) => print_scan(&list),
+                Err(e) => fail(&format!("scan failed: {e}")),
+            }
+        }
+        FilesystemKind::Ntfs => fail("NTFS scan is not implemented yet"),
+        FilesystemKind::Unknown => fail("unknown filesystem (run detect on the image)"),
     }
 }
 
@@ -90,19 +150,19 @@ fn do_detect(image: &str) -> ExitCode {
 }
 
 fn do_scan(image: &str) -> ExitCode {
-    let (dev, bs) = match open(image) {
-        Ok(x) => x,
-        Err(e) => return fail(&e),
+    let dev = match FileDevice::open(Path::new(image)) {
+        Ok(d) => d,
+        Err(e) => return fail(&format!("cannot open image: {e}")),
     };
-    scan_and_print(&dev, &bs)
+    scan_and_print(&dev)
 }
 
 fn do_scan_device(id: &str) -> ExitCode {
-    let (dev, bs, _) = match open_device(id) {
+    let (dev, _) = match open_device_raw(id) {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    scan_and_print(dev.as_ref(), &bs)
+    scan_and_print(dev.as_ref())
 }
 
 fn output_dest(out_path: &str) -> Result<(PathBuf, std::ffi::OsString), String> {
@@ -156,13 +216,19 @@ fn recover_entry(
         .open(out_dir.join(out_name))
         .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
     let res = match entry.confidence {
-        Confidence::Live => recover_live(dev, bs, entry.first_cluster, entry.size, &mut f),
+        Confidence::Live => {
+            let size = u32::try_from(entry.size)
+                .map_err(|_| "file size exceeds FAT32 4 GiB limit".to_string())?;
+            recover_live(dev, bs, entry.first_cluster, size, &mut f)
+        }
         Confidence::BestEffortGuess => {
-            recover_deleted_contiguous_guess(dev, bs, entry.first_cluster, entry.size, &mut f)
+            let size = u32::try_from(entry.size)
+                .map_err(|_| "file size exceeds FAT32 4 GiB limit".to_string())?;
+            recover_deleted_contiguous_guess(dev, bs, entry.first_cluster, size, &mut f)
         }
     };
     match res {
-        Ok(n) if n == entry.size as u64 => {
+        Ok(n) if n == entry.size => {
             println!("wrote {n} bytes to {out_display}");
             if entry.confidence == Confidence::BestEffortGuess {
                 println!(

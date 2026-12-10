@@ -158,7 +158,14 @@ fn recover_through_partition_window_writes_live_bytes() {
     assert_eq!(entry.confidence, Confidence::Live);
 
     let mut out = Vec::new();
-    let n = recover_live(dev.as_ref(), &bs, entry.first_cluster, entry.size, &mut out).unwrap();
+    let n = recover_live(
+        dev.as_ref(),
+        &bs,
+        entry.first_cluster,
+        entry.size as u32,
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(n, 5);
     assert_eq!(out, b"hello");
 

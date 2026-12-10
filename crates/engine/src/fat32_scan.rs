@@ -3,28 +3,11 @@
 use crate::fat32::Fat32BootSector;
 use crate::fat32_dir::parse_dir;
 use crate::fat32_recover::{follow_chain, read_cluster, RecoverError};
+use crate::scan_types::{MAX_DEPTH, MAX_ENTRIES};
 use mdrs_ports::ReadOnlyDevice;
 use std::collections::HashSet;
 
-pub const MAX_DEPTH: usize = 16;
-pub const MAX_ENTRIES: usize = 100_000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Confidence {
-    /// Entry is live; content follows the real FAT chain.
-    Live,
-    /// Entry was deleted; content is a contiguous-cluster guess, NOT verified.
-    BestEffortGuess,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct ScanResult {
-    pub path: String,
-    pub size: u32,
-    pub first_cluster: u32,
-    pub is_deleted: bool,
-    pub confidence: Confidence,
-}
+pub use crate::scan_types::{Confidence, ScanResult};
 
 struct Walker<'a> {
     dev: &'a dyn ReadOnlyDevice,
@@ -64,7 +47,7 @@ impl Walker<'_> {
             }
             self.out.push(ScanResult {
                 path,
-                size: e.size,
+                size: e.size as u64,
                 first_cluster: e.first_cluster,
                 is_deleted: e.is_deleted,
                 confidence: if e.is_deleted {

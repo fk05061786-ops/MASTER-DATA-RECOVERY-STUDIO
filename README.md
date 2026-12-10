@@ -6,7 +6,8 @@ Safety rules: sources are opened read-only; recovery output must be a
 separate, non-existing file; recovered deleted files are never claimed verified.
 
 Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names,
-filesystem detection, exFAT boot sector + directory entries), `cli` (list/detect/scan/recover).
+filesystem detection, exFAT boot sector + directory entries + FAT chain walk + directory scan),
+`cli` (list/detect/scan/recover).
 
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings

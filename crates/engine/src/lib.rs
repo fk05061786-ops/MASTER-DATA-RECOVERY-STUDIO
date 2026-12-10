@@ -1,7 +1,10 @@
 pub mod exfat;
 pub mod exfat_dir;
+pub mod exfat_recover;
+pub mod exfat_scan;
 pub mod fat32;
 pub mod fat32_dir;
 pub mod fat32_recover;
 pub mod fat32_scan;
 pub mod fs_detect;
+pub mod scan_types;
