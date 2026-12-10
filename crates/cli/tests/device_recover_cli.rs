@@ -221,3 +221,276 @@ fn recover_exfat_deleted_file_marks_unverified() {
     std::fs::remove_file(&img).ok();
     std::fs::remove_file(&out).ok();
 }
+
+// Fixture mirrors ntfs_scan::tests: 256 sectors × 512, MFT at LCN 100,
+// 16 records of 1024 bytes. LIVE.TXT non-resident at LCN 200, GONE.TXT
+// deleted at LCN 201, DOCS/CHILD.TXT resident.
+
+fn ntfs_resident_attr(typ: u32, content: &[u8]) -> Vec<u8> {
+    let mut a = vec![0u8; 0x18 + content.len()];
+    a[0..4].copy_from_slice(&typ.to_le_bytes());
+    let len = a.len().next_multiple_of(8);
+    a.resize(len, 0);
+    a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    a[0x10..0x14].copy_from_slice(&(content.len() as u32).to_le_bytes());
+    a[0x14..0x16].copy_from_slice(&(0x18u16).to_le_bytes());
+    a[0x18..0x18 + content.len()].copy_from_slice(content);
+    a
+}
+
+fn ntfs_nonres_attr(typ: u32, real_size: u64, runs: &[u8]) -> Vec<u8> {
+    let mut a = vec![0u8; 0x40 + runs.len()];
+    a[0..4].copy_from_slice(&typ.to_le_bytes());
+    let len = a.len().next_multiple_of(8);
+    a.resize(len, 0);
+    a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    a[8] = 1;
+    a[0x20..0x22].copy_from_slice(&(0x40u16).to_le_bytes());
+    a[0x30..0x38].copy_from_slice(&real_size.to_le_bytes());
+    a[0x40..0x40 + runs.len()].copy_from_slice(runs);
+    a
+}
+
+fn ntfs_file_name_content(
+    parent_index: u64,
+    parent_seq: u16,
+    name: &str,
+    namespace: u8,
+    size: u64,
+) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let mut c = vec![0u8; 0x42 + units.len() * 2];
+    let parent_ref = ((parent_seq as u64) << 48) | (parent_index & 0xFFFF_FFFF_FFFF);
+    c[0..8].copy_from_slice(&parent_ref.to_le_bytes());
+    c[0x30..0x38].copy_from_slice(&size.to_le_bytes());
+    c[0x40] = units.len() as u8;
+    c[0x41] = namespace;
+    for (i, u) in units.iter().enumerate() {
+        c[0x42 + i * 2..0x44 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    c
+}
+
+fn ntfs_build_record(flags: u16, seq: u16, base_index: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
+    let mut attr_off = 0x38usize;
+    let (mut body, size, usa_count) = loop {
+        let mut b = vec![0u8; 0x30];
+        b[0..4].copy_from_slice(b"FILE");
+        b[0x10..0x12].copy_from_slice(&seq.to_le_bytes());
+        b[0x14..0x16].copy_from_slice(&(attr_off as u16).to_le_bytes());
+        b[0x16..0x18].copy_from_slice(&flags.to_le_bytes());
+        b[0x20..0x28].copy_from_slice(&base_index.to_le_bytes());
+        b[0x04..0x06].copy_from_slice(&(0x30u16).to_le_bytes());
+        b.resize(attr_off, 0);
+        for a in attrs {
+            b.extend_from_slice(a);
+        }
+        b.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        b.extend_from_slice(&[0u8; 4]);
+        let bytes_used = b.len();
+        let size = b.len().next_multiple_of(1024);
+        let usa_count = size / 512 + 1;
+        let needed = (0x30 + usa_count * 2).next_multiple_of(8);
+        if needed == attr_off {
+            b[0x06..0x08].copy_from_slice(&(usa_count as u16).to_le_bytes());
+            b[0x18..0x1C].copy_from_slice(&(bytes_used as u32).to_le_bytes());
+            break (b, size, usa_count);
+        }
+        attr_off = needed;
+    };
+    body.resize(size, 0);
+    let usn: u16 = 0x0001;
+    body[0x30..0x32].copy_from_slice(&usn.to_le_bytes());
+    for i in 1..usa_count {
+        let target = i * 512;
+        let saved = [body[target - 2], body[target - 1]];
+        body[0x30 + i * 2..0x32 + i * 2].copy_from_slice(&saved);
+        body[target - 2..target].copy_from_slice(&usn.to_le_bytes());
+    }
+    body
+}
+
+const NTFS_REC: usize = 1024;
+const NTFS_MFT_LCN: u64 = 100;
+const NTFS_MFT_BYTES: usize = 16 * NTFS_REC;
+
+fn ntfs_write_rec(img: &mut [u8], idx: usize, rec: &[u8]) {
+    let off = NTFS_MFT_LCN as usize * 512 + idx * NTFS_REC;
+    img[off..off + NTFS_REC].copy_from_slice(rec);
+}
+
+fn ntfs_image_with_files() -> Vec<u8> {
+    let mut img = vec![0u8; 256 * 512];
+    img[3..11].copy_from_slice(b"NTFS    ");
+    img[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+    img[0x0D] = 1;
+    img[0x28..0x30].copy_from_slice(&256u64.to_le_bytes());
+    img[0x30..0x38].copy_from_slice(&NTFS_MFT_LCN.to_le_bytes());
+    img[0x38..0x40].copy_from_slice(&4u64.to_le_bytes());
+    img[0x40] = 2;
+    img[0x1FE] = 0x55;
+    img[0x1FF] = 0xAA;
+
+    let r0 = ntfs_build_record(
+        0x01,
+        1,
+        0,
+        &[ntfs_nonres_attr(
+            0x80,
+            NTFS_MFT_BYTES as u64,
+            &[0x11, 0x20, 0x64, 0x00],
+        )],
+    );
+    img[NTFS_MFT_LCN as usize * 512..NTFS_MFT_LCN as usize * 512 + NTFS_REC].copy_from_slice(&r0);
+
+    let r5 = ntfs_build_record(
+        0x03,
+        1,
+        0,
+        &[ntfs_resident_attr(
+            0x30,
+            &ntfs_file_name_content(5, 1, ".", 1, 0),
+        )],
+    );
+    ntfs_write_rec(&mut img, 5, &r5);
+
+    let r6 = ntfs_build_record(
+        0x01,
+        1,
+        0,
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(5, 1, "LIVE.TXT", 1, 5)),
+            ntfs_nonres_attr(0x80, 5, &[0x21, 0x01, 0xC8, 0x00]),
+        ],
+    );
+    ntfs_write_rec(&mut img, 6, &r6);
+
+    let r7 = ntfs_build_record(
+        0x00,
+        1,
+        0,
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(5, 1, "GONE.TXT", 1, 5)),
+            ntfs_nonres_attr(0x80, 5, &[0x21, 0x01, 0xC9, 0x00]),
+        ],
+    );
+    ntfs_write_rec(&mut img, 7, &r7);
+
+    let r8 = ntfs_build_record(
+        0x03,
+        1,
+        0,
+        &[ntfs_resident_attr(
+            0x30,
+            &ntfs_file_name_content(5, 1, "DOCS", 1, 0),
+        )],
+    );
+    ntfs_write_rec(&mut img, 8, &r8);
+
+    let r9 = ntfs_build_record(
+        0x01,
+        1,
+        0,
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(8, 1, "CHILD.TXT", 1, 4)),
+            ntfs_resident_attr(0x80, b"kid!"),
+        ],
+    );
+    ntfs_write_rec(&mut img, 9, &r9);
+
+    img[200 * 512..200 * 512 + 5].copy_from_slice(b"hello");
+    img[201 * 512..201 * 512 + 5].copy_from_slice(b"gone!");
+
+    img
+}
+
+#[test]
+fn recover_ntfs_live_file_writes_verified_bytes() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-live-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-live-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let run = || {
+        Command::new(bin())
+            .args([
+                "recover",
+                img.to_str().unwrap(),
+                "/LIVE.TXT",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run cli")
+    };
+
+    let first = run();
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("wrote 5 bytes"), "{stdout}");
+    assert!(!stdout.contains("NOT verified"), "{stdout}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"hello");
+
+    let second = run();
+    assert!(!second.status.success(), "second run must refuse");
+    let stderr2 = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr2.contains("must not exist"), "{stderr2}");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn recover_ntfs_deleted_file_marks_unverified() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-gone-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-gone-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let o = Command::new(bin())
+        .args([
+            "recover",
+            img.to_str().unwrap(),
+            "/GONE.TXT",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cli");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("wrote 5 bytes"), "{stdout}");
+    assert!(stdout.contains("NOT verified"), "{stdout}");
+    assert!(stdout.contains("NTFS"), "{stdout}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"gone!");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn recover_ntfs_resident_file_writes_bytes() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-resident-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-resident-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let o = Command::new(bin())
+        .args([
+            "recover",
+            img.to_str().unwrap(),
+            "/DOCS/CHILD.TXT",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cli");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("wrote 4 bytes"), "{stdout}");
+    assert!(!stdout.contains("NOT verified"), "{stdout}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"kid!");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}

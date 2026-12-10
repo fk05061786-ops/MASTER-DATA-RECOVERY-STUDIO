@@ -1,4 +1,4 @@
-# Status (milestone M3 in progress; FAT32 + exFAT recovery, exFAT + NTFS detection/parsing/scan)
+# Status (milestone M3 in progress; FAT32 + exFAT recovery, NTFS detection/parsing/scan/recovery)
 
 ## Verified (Linux ARM / Termux)
 - M1: FAT32 boot sector, directory entries, long file names (LFN), cluster chains, recursive scan
@@ -41,10 +41,18 @@
   broken parents/corrupt records skipped not fatal); CLI `scan` NTFS arm dispatches
   through shared `scan_results` (boot parse first, then scan; "not supported" only
   for `recover`)
-- 146 engine + 25 ports + 6 engine E2E + 11 CLI unit + 5 CLI binary tests (193 total),
+- M3 Step 5: NTFS file content recovery — `ntfs_recover::recover_live` /
+  `recover_deleted` (resident inline $DATA + non-resident runlists with sparse
+  zero-fill; run/size caps and consumed-run bounds pre-validated so failures
+  write nothing); parser captures resident bytes and skips compressed/encrypted
+  $DATA; CLI `recover` / `recover --device` NTFS dispatch via `Target::Ntfs` +
+  `load_records`/`locate_by_path`; deleted NTFS (incl. resident) stays
+  BestEffortGuess/unverified; engine image tests + CLI binary tests on the
+  existing fixture (LIVE/GONE/CHILD + deleted-resident DEAD)
+- 170 engine + 25 ports + 6 engine E2E + 12 CLI unit + 8 CLI binary tests (221 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
-- `cargo check --workspace --target x86_64-pc-windows-msvc` passes (compile-only)
+- `cargo check --workspace --target x86_64-pc-windows-msvc` passes (compile-only; no Windows hardware execution)
 
 ## Added, not yet exercised
 - CI workflow `.github/workflows/ci.yml` (fmt/clippy/test on ubuntu + windows runners);
@@ -55,9 +63,12 @@
 ## NOT verified / not done
 - Anything on Windows hardware or physical devices (no Windows build executed locally,
   no physical device access); cross-target check attempted separately if toolchain allows
-- NTFS recovery (`ntfs_recover`, Step 5) — `recover` on NTFS still refuses with
-  "NTFS recovery is not supported yet"; no `$ATTRIBUTE_LIST`, named streams, or index
-  ($I30) parsing; `ScanResult.first_cluster` is u32 (LCNs ≥ 2^32 not representable)
+- NTFS: no `$ATTRIBUTE_LIST`/extension records, named $DATA streams, or index
+  ($I30) directory recovery; compressed/encrypted $DATA is not decoded (skipped
+  at parse; recovery reports unsupported); `ScanResult.first_cluster` is u32
+  (LCNs ≥ 2^32 show truncated in scan output — NTFS recovery uses the MFT
+  record directly, not `first_cluster`); deleted clusters may have been reused,
+  so best-effort output can be wrong
 - File carving, deep scan
 - Fragmented or overwritten deleted files (guess may be wrong)
 - exFAT upcase-table name hash (checksum_ok flag only; hash not verified)

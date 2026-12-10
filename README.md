@@ -5,9 +5,15 @@ Independent data recovery engine in Rust (early development).
 Safety rules: sources are opened read-only; recovery output must be a
 separate, non-existing file; recovered deleted files are never claimed verified.
 
+`recover` also works on NTFS volumes (live and deleted files, resident and
+non-resident data). Deleted NTFS files reuse their retained runlist and are
+always reported best-effort/unverified — never treat them as verified.
+Compressed/encrypted data, named streams, `$ATTRIBUTE_LIST` and index roots
+are not supported.
+
 Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names,
 filesystem detection, exFAT boot sector + directory entries + FAT chain walk + directory scan
-+ content recovery, NTFS boot sector + MFT record parsing + directory scan), `cli`
++ content recovery, NTFS boot sector + MFT record parsing + directory scan + content recovery (resident + non-resident runlists)), `cli`
 (list/detect/scan/recover).
 
     cargo fmt --all -- --check

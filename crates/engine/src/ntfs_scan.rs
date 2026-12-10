@@ -185,14 +185,12 @@ fn by_parent_best(names: &[NtfsFileName]) -> Option<&NtfsFileName> {
     names.iter().min_by_key(|n| rank(n))
 }
 
-/// Scan an NTFS volume: read the MFT and emit rows for named base files.
-///
-/// Live entries get `Confidence::Live`; deleted ones get
-/// `Confidence::BestEffortGuess`. Paths are best-effort: entries whose
-/// parent chain cannot be verified are skipped rather than guessed.
-pub fn scan(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, NtfsError> {
-    let bs = parse_boot_sector(dev)?;
-
+/// Load the full MFT record table for a parsed boot sector.
+/// The root directory record (index 5) must be present and parseable.
+pub fn load_records(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+) -> Result<Vec<Option<NtfsRecord>>, NtfsError> {
     let rec_size = u64::from(bs.mft_record_size);
     let cs = u64::from(bs.cluster_size);
     let mft_abs = bs
@@ -214,14 +212,14 @@ pub fn scan(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, NtfsError> {
     if data.runs[0].lcn != Some(bs.mft_lcn) {
         return Err(NtfsError::Invalid("mft lcn mismatch"));
     }
-    let lay = build_layout(&data.runs, &bs)?;
+    let lay = build_layout(&data.runs, bs)?;
 
     let usable = data.real_size.min(lay.total);
     let count = (usable / rec_size).min(MAX_ENTRIES as u64);
     if count == 0 {
         return Err(NtfsError::Invalid("empty mft"));
     }
-    let table = read_table(dev, &bs, &lay, rec_size, count)?;
+    let table = read_table(dev, bs, &lay, rec_size, count)?;
 
     // Root directory must be present and parseable.
     table
@@ -229,11 +227,18 @@ pub fn scan(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, NtfsError> {
         .and_then(Option::as_ref)
         .ok_or(NtfsError::Invalid("missing root directory record"))?;
 
+    Ok(table)
+}
+
+fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
     // Emit one row per (record, parent) pair: DOS/Win32 aliases of the same
     // file under one parent collapse to the best-ranked name; hard links under
     // different parents each get a path.
     let mut out = Vec::new();
-    for rec in table.iter().flatten() {
+    for (idx, rec_opt) in table.iter().enumerate() {
+        let Some(rec) = rec_opt.as_ref() else {
+            continue;
+        };
         if rec.base_index != 0 || rec.is_dir || rec.file_names.is_empty() {
             continue;
         }
@@ -252,11 +257,11 @@ pub fn scan(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, NtfsError> {
             }
         }
         for name in by_parent {
-            let Some(path) = build_path(name, &table) else {
+            let Some(path) = build_path(name, table) else {
                 continue;
             };
             if out.len() >= MAX_ENTRIES {
-                return Ok(out);
+                return out;
             }
             let size = rec.data.as_ref().map(|d| d.real_size).unwrap_or(name.size);
             let first_cluster = rec
@@ -265,20 +270,46 @@ pub fn scan(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, NtfsError> {
                 .and_then(|d| d.runs.iter().find_map(|r| r.lcn))
                 .and_then(|l| u32::try_from(l).ok())
                 .unwrap_or(0);
-            out.push(ScanResult {
-                path,
-                size,
-                first_cluster,
-                is_deleted: !rec.in_use,
-                confidence: if rec.in_use {
-                    Confidence::Live
-                } else {
-                    Confidence::BestEffortGuess
+            out.push((
+                ScanResult {
+                    path,
+                    size,
+                    first_cluster,
+                    is_deleted: !rec.in_use,
+                    confidence: if rec.in_use {
+                        Confidence::Live
+                    } else {
+                        Confidence::BestEffortGuess
+                    },
                 },
-            });
+                idx,
+            ));
         }
     }
-    Ok(out)
+    out
+}
+
+/// Locate the MFT record index for a scan path, reusing scan's ranking and
+/// path rules so a located record is the row `scan` printed for that path.
+pub fn locate_by_path(table: &[Option<NtfsRecord>], path: &str) -> Option<usize> {
+    collect_entries(table)
+        .into_iter()
+        .find(|(r, _)| r.path == path)
+        .map(|(_, i)| i)
+}
+
+/// Scan an NTFS volume: read the MFT and emit rows for named base files.
+///
+/// Live entries get `Confidence::Live`; deleted ones get
+/// `Confidence::BestEffortGuess`. Paths are best-effort: entries whose
+/// parent chain cannot be verified are skipped rather than guessed.
+pub fn scan(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, NtfsError> {
+    let bs = parse_boot_sector(dev)?;
+    let table = load_records(dev, &bs)?;
+    Ok(collect_entries(&table)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect())
 }
 
 #[cfg(test)]
@@ -460,6 +491,9 @@ mod tests {
         );
         write_rec(&mut img, 9, &r9);
 
+        img[200 * 512..200 * 512 + 5].copy_from_slice(b"hello");
+        img[201 * 512..201 * 512 + 5].copy_from_slice(b"gone!");
+
         img
     }
 
@@ -494,6 +528,94 @@ mod tests {
         assert_eq!(child.first_cluster, 0); // resident
         assert!(!child.is_deleted);
         assert_eq!(child.confidence, Confidence::Live);
+    }
+
+    fn recover_fixture_path(img: &[u8], path: &str) -> (u64, Vec<u8>, bool) {
+        let dev = MemoryDevice::new(img.to_vec());
+        let bs = parse_boot_sector(&dev).unwrap();
+        let table = load_records(&dev, &bs).unwrap();
+        let idx = locate_by_path(&table, path).expect("path must locate");
+        let rec = table[idx].as_ref().expect("located record must exist");
+        let in_use = rec.in_use;
+        let mut out = Vec::new();
+        let n = if in_use {
+            crate::ntfs_recover::recover_live(&dev, &bs, rec, &mut out).unwrap()
+        } else {
+            crate::ntfs_recover::recover_deleted(&dev, &bs, rec, &mut out).unwrap()
+        };
+        (n, out, in_use)
+    }
+
+    fn scan_confidence(img: &[u8], path: &str) -> Confidence {
+        let dev = MemoryDevice::new(img.to_vec());
+        scan(&dev)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.path == path)
+            .expect("scan row")
+            .confidence
+    }
+
+    #[test]
+    fn recover_live_nonresident_fixture_file() {
+        let img = fixture_image();
+        let (n, out, in_use) = recover_fixture_path(&img, "/LIVE.TXT");
+        assert_eq!((n, out.as_slice(), in_use), (5, b"hello".as_slice(), true));
+        assert_eq!(scan_confidence(&img, "/LIVE.TXT"), Confidence::Live);
+    }
+
+    #[test]
+    fn recover_deleted_nonresident_fixture_file() {
+        let img = fixture_image();
+        let (n, out, in_use) = recover_fixture_path(&img, "/GONE.TXT");
+        assert_eq!((n, out.as_slice(), in_use), (5, b"gone!".as_slice(), false));
+        assert_eq!(
+            scan_confidence(&img, "/GONE.TXT"),
+            Confidence::BestEffortGuess
+        );
+    }
+
+    #[test]
+    fn recover_resident_fixture_file() {
+        let img = fixture_image();
+        let (n, out, in_use) = recover_fixture_path(&img, "/DOCS/CHILD.TXT");
+        assert_eq!((n, out.as_slice(), in_use), (4, b"kid!".as_slice(), true));
+    }
+
+    #[test]
+    fn recover_deleted_resident_fixture_file() {
+        let mut img = fixture_image();
+        write_rec(
+            &mut img,
+            10,
+            &build_record(
+                0x00,
+                1,
+                0,
+                &[
+                    resident_attr(0x30, &file_name_content(5, 1, "DEAD.TXT", 1, 4)),
+                    resident_attr(0x80, b"dead"),
+                ],
+            ),
+        );
+        let (n, out, in_use) = recover_fixture_path(&img, "/DEAD.TXT");
+        assert_eq!((n, out.as_slice(), in_use), (4, b"dead".as_slice(), false));
+        assert_eq!(
+            scan_confidence(&img, "/DEAD.TXT"),
+            Confidence::BestEffortGuess
+        );
+    }
+
+    #[test]
+    fn corrupt_record_is_not_locatable_for_recovery() {
+        let mut img = fixture_image();
+        let off = MFT_LCN as usize * 512 + 6 * REC;
+        img[off..off + REC].fill(0xAA);
+        let dev = MemoryDevice::new(img);
+        let bs = parse_boot_sector(&dev).unwrap();
+        let table = load_records(&dev, &bs).unwrap();
+        assert!(table[6].is_none());
+        assert!(locate_by_path(&table, "/LIVE.TXT").is_none());
     }
 
     #[test]

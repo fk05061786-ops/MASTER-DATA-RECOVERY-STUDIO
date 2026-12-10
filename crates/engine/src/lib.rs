@@ -9,5 +9,6 @@ pub mod fat32_scan;
 pub mod fs_detect;
 pub mod ntfs;
 pub mod ntfs_mft;
+pub mod ntfs_recover;
 pub mod ntfs_scan;
 pub mod scan_types;

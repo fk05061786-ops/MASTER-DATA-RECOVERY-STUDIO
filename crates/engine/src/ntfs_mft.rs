@@ -12,6 +12,10 @@ const ATTR_DATA: u32 = 0x80;
 const MAX_ATTRIBUTES: usize = 64;
 /// Hard cap on data runs to bound corrupt-record work.
 const MAX_DATA_RUNS: usize = 4096;
+/// Attribute-header flag bits (offset +0x0C) whose $DATA cannot be read as plain
+/// bytes: any compression format (low byte) or encryption. Sparse (0x8000) is
+/// fine — its holes are ordinary `lcn: None` runs.
+const ATTR_FLAG_UNSUPPORTED_MASK: u16 = 0x00FF | 0x4000;
 
 /// A parsed `$FILE_NAME` attribute.
 #[derive(Debug, PartialEq, Eq)]
@@ -28,6 +32,8 @@ pub struct NtfsFileName {
 pub struct NtfsData {
     pub real_size: u64,
     pub runs: Vec<NtfsRun>,
+    /// Inline bytes for resident unnamed $DATA; `None` for non-resident.
+    pub resident: Option<Vec<u8>>,
 }
 
 /// One data-run entry: cluster count and optional starting LCN (None = sparse).
@@ -139,6 +145,7 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
         }
         let non_res = b[pos + 8];
         let name_len = b[pos + 9];
+        let attr_flags = le16(&b, pos + 0x0C);
 
         if typ == ATTR_FILE_NAME && non_res == 0 {
             // Resident $FILE_NAME: header 0x18 bytes with content at +0x14/+0x10.
@@ -156,7 +163,11 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
             }
             let content = &b[pos + content_off..pos + content_off + content_len];
             file_names.push(parse_file_name(content)?);
-        } else if typ == ATTR_DATA && name_len == 0 && data.is_none() {
+        } else if typ == ATTR_DATA
+            && name_len == 0
+            && data.is_none()
+            && attr_flags & ATTR_FLAG_UNSUPPORTED_MASK == 0
+        {
             if non_res == 0 {
                 if attr_len < 0x18 {
                     return Err(NtfsError::Invalid("resident data too short"));
@@ -173,6 +184,7 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                 data = Some(NtfsData {
                     real_size: content_len as u64,
                     runs: vec![],
+                    resident: Some(b[pos + content_off..pos + content_off + content_len].to_vec()),
                 });
             } else if non_res == 1 {
                 if attr_len < 0x40 {
@@ -184,7 +196,11 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                 }
                 let real_size = le64(&b, pos + 0x30);
                 let runs = parse_runs(&b[pos + runs_off..pos + attr_len])?;
-                data = Some(NtfsData { real_size, runs });
+                data = Some(NtfsData {
+                    real_size,
+                    runs,
+                    resident: None,
+                });
             }
             // Other non-residency markers: skip.
         }
@@ -428,6 +444,7 @@ mod tests {
                 len_clusters: 16
             }]
         );
+        assert!(d.resident.is_none());
     }
 
     #[test]
@@ -438,6 +455,43 @@ mod tests {
         let d = rec.data.unwrap();
         assert_eq!(d.real_size, 2);
         assert!(d.runs.is_empty());
+        assert_eq!(d.resident, Some(b"hi".to_vec()));
+    }
+
+    #[test]
+    fn compressed_nonresident_data_is_skipped() {
+        let mut a = nonres_attr(ATTR_DATA, 100, &[0x11, 0x01, 0x10]);
+        a[0x0C..0x0E].copy_from_slice(&1u16.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[a]);
+        let rec = parse(&body).unwrap();
+        assert!(rec.data.is_none());
+    }
+
+    #[test]
+    fn encrypted_resident_data_is_skipped() {
+        let mut a = resident_attr(ATTR_DATA, b"hi");
+        a[0x0C..0x0E].copy_from_slice(&0x4000u16.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[a]);
+        let rec = parse(&body).unwrap();
+        assert!(rec.data.is_none());
+    }
+
+    #[test]
+    fn sparse_flag_nonresident_data_still_parses() {
+        let mut a = nonres_attr(ATTR_DATA, 8192, &[0x11, 0x10, 0x04]);
+        a[0x0C..0x0E].copy_from_slice(&0x8000u16.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[a]);
+        let rec = parse(&body).unwrap();
+        let d = rec.data.unwrap();
+        assert_eq!(d.real_size, 8192);
+        assert_eq!(
+            d.runs,
+            vec![NtfsRun {
+                lcn: Some(4),
+                len_clusters: 16
+            }]
+        );
+        assert!(d.resident.is_none());
     }
 
     #[test]

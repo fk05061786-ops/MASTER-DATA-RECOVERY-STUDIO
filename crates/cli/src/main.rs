@@ -7,8 +7,14 @@ use mdrs_engine::fat32::{parse_boot_sector, Fat32BootSector};
 use mdrs_engine::fat32_recover::{recover_deleted_contiguous_guess, recover_live};
 use mdrs_engine::fat32_scan::{scan, Confidence};
 use mdrs_engine::fs_detect::{detect_filesystem, FilesystemKind};
-use mdrs_engine::ntfs::parse_boot_sector as parse_ntfs_boot_sector;
+use mdrs_engine::ntfs::{parse_boot_sector as parse_ntfs_boot_sector, NtfsBootSector};
+use mdrs_engine::ntfs_recover::{
+    recover_deleted as ntfs_recover_deleted, recover_live as ntfs_recover_live,
+};
 use mdrs_engine::ntfs_scan::scan as ntfs_scan;
+use mdrs_engine::ntfs_scan::{
+    load_records as ntfs_load_records, locate_by_path as ntfs_locate_by_path,
+};
 use mdrs_engine::scan_types::ScanResult;
 use mdrs_ports::discovery::{self, DeviceSelection};
 use mdrs_ports::{FileDevice, ReadOnlyDevice};
@@ -26,6 +32,7 @@ fn fail(msg: &str) -> ExitCode {
 enum Target {
     Fat32(Fat32BootSector),
     ExFat(ExFatBootSector),
+    Ntfs(NtfsBootSector),
 }
 
 fn open_target(dev: &dyn ReadOnlyDevice) -> Result<Target, String> {
@@ -37,7 +44,11 @@ fn open_target(dev: &dyn ReadOnlyDevice) -> Result<Target, String> {
                     .map_err(|e| format!("not a valid exFAT volume: {e}"))?;
                 return Ok(Target::ExFat(bs));
             }
-            FilesystemKind::Ntfs => return Err("NTFS recovery is not supported yet".into()),
+            FilesystemKind::Ntfs => {
+                let bs = parse_ntfs_boot_sector(dev)
+                    .map_err(|e| format!("not a valid NTFS volume: {e}"))?;
+                return Ok(Target::Ntfs(bs));
+            }
             FilesystemKind::Unknown => return Err("unknown filesystem".into()),
             FilesystemKind::Fat32 => {}
         }
@@ -198,6 +209,30 @@ fn ensure_no_conflict(
     Ok(())
 }
 
+/// Loads the MFT record for `path` and extracts it. Reloads the table
+/// `recover_entry` already scanned — acceptable: the source is read-only and
+/// this keeps one record-location code path (`locate_by_path`).
+fn ntfs_recover(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    path: &str,
+    deleted: bool,
+    out: &mut dyn std::io::Write,
+) -> Result<u64, String> {
+    let table = ntfs_load_records(dev, bs).map_err(|e| format!("scan failed: {e}"))?;
+    let idx = ntfs_locate_by_path(&table, path)
+        .ok_or_else(|| "path not found in scan (use the exact path from scan)".to_string())?;
+    let record = table[idx]
+        .as_ref()
+        .ok_or_else(|| "record not found in scan (use the exact path from scan)".to_string())?;
+    let res = if deleted {
+        ntfs_recover_deleted(dev, bs, record, out)
+    } else {
+        ntfs_recover_live(dev, bs, record, out)
+    };
+    res.map_err(|e| e.to_string())
+}
+
 fn recover_entry(
     dev: &dyn ReadOnlyDevice,
     target: &Target,
@@ -209,6 +244,7 @@ fn recover_entry(
     let list = match target {
         Target::Fat32(bs) => scan(dev, bs).map_err(|e| format!("scan failed: {e}")),
         Target::ExFat(bs) => exfat_scan(dev, bs).map_err(|e| format!("scan failed: {e}")),
+        Target::Ntfs(_) => ntfs_scan(dev).map_err(|e| format!("scan failed: {e}")),
     }?;
     let entry = list
         .iter()
@@ -239,14 +275,23 @@ fn recover_entry(
             exfat_recover_deleted(dev, bs, entry.first_cluster, entry.size, &mut f)
                 .map_err(|e| e.to_string())
         }
+        (Target::Ntfs(bs), Confidence::Live) => ntfs_recover(dev, bs, path, false, &mut f),
+        (Target::Ntfs(bs), Confidence::BestEffortGuess) => {
+            ntfs_recover(dev, bs, path, true, &mut f)
+        }
     };
     match res {
         Ok(n) if n == entry.size => {
             println!("wrote {n} bytes to {out_display}");
             if entry.confidence == Confidence::BestEffortGuess {
-                println!(
-                    "NOTE: deleted file, best-effort contiguous guess, NOT verified. Check the content yourself."
-                );
+                match target {
+                    Target::Ntfs(_) => println!(
+                        "NOTE: deleted NTFS file, best-effort runlist recovery, NOT verified. Check the content yourself."
+                    ),
+                    _ => println!(
+                        "NOTE: deleted file, best-effort contiguous guess, NOT verified. Check the content yourself."
+                    ),
+                }
             }
             Ok(())
         }
@@ -490,13 +535,37 @@ mod tests {
         assert!(matches!(open_target(&dev), Ok(Target::Fat32(_))));
     }
 
+    fn ntfs_boot_image() -> Vec<u8> {
+        let mut v = vec![0u8; BPS];
+        v[3..11].copy_from_slice(b"NTFS    ");
+        v[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        v[0x0D] = 1;
+        v[0x28..0x30].copy_from_slice(&256u64.to_le_bytes());
+        v[0x30..0x38].copy_from_slice(&100u64.to_le_bytes());
+        v[0x38..0x40].copy_from_slice(&4u64.to_le_bytes());
+        v[0x40] = 2;
+        v[510] = 0x55;
+        v[511] = 0xAA;
+        v
+    }
+
     #[test]
-    fn open_target_rejects_ntfs() {
+    fn open_target_parses_ntfs() {
+        let dev = MemoryDevice::new(ntfs_boot_image());
+        match open_target(&dev) {
+            Ok(Target::Ntfs(bs)) => assert_eq!(bs.mft_lcn, 100),
+            Ok(_) => panic!("expected NTFS"),
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+
+    #[test]
+    fn open_target_rejects_invalid_ntfs() {
         let mut v = vec![0u8; BPS];
         v[3..11].copy_from_slice(b"NTFS    ");
         let dev = MemoryDevice::new(v);
         let err = open_target(&dev).unwrap_err();
-        assert!(err.contains("NTFS recovery is not supported"), "{err}");
+        assert!(err.contains("not a valid NTFS"), "{err}");
     }
 
     #[test]
