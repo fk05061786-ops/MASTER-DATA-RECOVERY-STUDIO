@@ -1,0 +1,802 @@
+//! NTFS MFT record parsing: fixups, attributes, and data runs.
+//!
+//! Untrusted input: every length and offset read from a record is bounds-checked
+//! before use; arithmetic is checked. Malformed records return an error and are
+//! skipped by the scanner rather than panicking.
+
+use super::ntfs::{le16, le32, le64, NtfsError};
+
+const ATTR_FILE_NAME: u32 = 0x30;
+const ATTR_DATA: u32 = 0x80;
+/// Hard cap on attributes per record to bound corrupt-record work.
+const MAX_ATTRIBUTES: usize = 64;
+/// Hard cap on data runs to bound corrupt-record work.
+const MAX_DATA_RUNS: usize = 4096;
+
+/// A parsed `$FILE_NAME` attribute.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NtfsFileName {
+    pub parent_index: u64,
+    pub parent_seq: u16,
+    pub name: String,
+    pub namespace: u8,
+    pub size: u64,
+}
+
+/// A parsed `$DATA` attribute (unnamed, base record only).
+#[derive(Debug, PartialEq, Eq)]
+pub struct NtfsData {
+    pub real_size: u64,
+    pub runs: Vec<NtfsRun>,
+}
+
+/// One data-run entry: cluster count and optional starting LCN (None = sparse).
+#[derive(Debug, PartialEq, Eq)]
+pub struct NtfsRun {
+    pub lcn: Option<u64>,
+    pub len_clusters: u64,
+}
+
+/// A parsed MFT record.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NtfsRecord {
+    pub in_use: bool,
+    pub is_dir: bool,
+    pub seq: u16,
+    pub base_index: u64,
+    pub file_names: Vec<NtfsFileName>,
+    pub data: Option<NtfsData>,
+}
+
+/// Read little-endian unsigned integer from `buf` at `pos`, up to 8 bytes.
+fn read_uint(buf: &[u8], pos: usize, size: usize) -> u64 {
+    let mut v = 0u64;
+    for i in 0..size.min(8) {
+        v |= u64::from(buf[pos + i]) << (8 * i);
+    }
+    v
+}
+
+/// Parse one MFT record of `sector_size`-byte sectors (the fixup granularity).
+///
+/// `sector_size` is the device sector size (typically 512); NTFS stamps a
+/// USA (update sequence array) over the last two bytes of every sector.
+pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsError> {
+    let ss = usize::from(sector_size);
+    if ss < 2 {
+        return Err(NtfsError::Invalid("sector size too small"));
+    }
+    if buf.len() < 0x30 {
+        return Err(NtfsError::Invalid("record too small"));
+    }
+    if &buf[0..4] != b"FILE" {
+        return Err(NtfsError::Invalid("record magic"));
+    }
+
+    let usa_off = usize::from(le16(buf, 0x04));
+    let usa_count = usize::from(le16(buf, 0x06));
+    if usa_count < buf.len() / ss + 1 {
+        return Err(NtfsError::Invalid("update sequence count"));
+    }
+    if usa_off < 0x2A {
+        return Err(NtfsError::Invalid("update sequence offset"));
+    }
+    let usa_end = usa_off + usa_count * 2;
+    if usa_end > buf.len() {
+        return Err(NtfsError::Invalid("update sequence overflow"));
+    }
+
+    // Apply fixups: the USN lives in the original buffer; targets come from the
+    // pristine buffer too (targets are non-overlapping so one pass is safe).
+    let usn = le16(buf, usa_off);
+    let mut b = buf.to_vec();
+    for i in 1..usa_count {
+        let Some(target) = i.checked_mul(ss) else {
+            return Err(NtfsError::Invalid("fixup target overflow"));
+        };
+        if target > b.len() {
+            return Err(NtfsError::Invalid("fixup target past record"));
+        }
+        if le16(&b, target - 2) != usn {
+            return Err(NtfsError::Invalid("fixup usn mismatch"));
+        }
+        let fix = le16(buf, usa_off + i * 2);
+        b[target - 2..target].copy_from_slice(&fix.to_le_bytes());
+    }
+
+    let attr_off = usize::from(le16(&b, 0x14));
+    if !attr_off.is_multiple_of(8) || attr_off < usa_end || attr_off >= b.len() {
+        return Err(NtfsError::Invalid("attribute offset"));
+    }
+    let end = (le32(&b, 0x18) as usize).min(b.len());
+    let in_use = le16(&b, 0x16) & 0x01 != 0;
+    let is_dir = le16(&b, 0x16) & 0x02 != 0;
+    let seq = le16(&b, 0x10);
+    let base_index = le64(&b, 0x20) & 0x0000_FFFF_FFFF_FFFF;
+
+    let mut pos = attr_off;
+    let mut file_names = Vec::new();
+    let mut data: Option<NtfsData> = None;
+    let mut n = 0usize;
+    while pos + 4 <= end {
+        if n >= MAX_ATTRIBUTES {
+            break;
+        }
+        n += 1;
+        let typ = le32(&b, pos);
+        if typ == 0xFFFF_FFFF {
+            break;
+        }
+        if pos + 16 > end {
+            return Err(NtfsError::Invalid("attribute header truncated"));
+        }
+        let attr_len = le32(&b, pos + 4) as usize;
+        if attr_len < 16 || !attr_len.is_multiple_of(8) {
+            return Err(NtfsError::Invalid("attribute length"));
+        }
+        if pos.checked_add(attr_len).is_none_or(|p| p > end) {
+            return Err(NtfsError::Invalid("attribute past record"));
+        }
+        let non_res = b[pos + 8];
+        let name_len = b[pos + 9];
+
+        if typ == ATTR_FILE_NAME && non_res == 0 {
+            // Resident $FILE_NAME: header 0x18 bytes with content at +0x14/+0x10.
+            if attr_len < 0x18 {
+                return Err(NtfsError::Invalid("file name attribute too short"));
+            }
+            let content_off = usize::from(le16(&b, pos + 0x14));
+            let content_len = le32(&b, pos + 0x10) as usize;
+            if content_off < 0x18
+                || content_off
+                    .checked_add(content_len)
+                    .is_none_or(|c| c > attr_len)
+            {
+                return Err(NtfsError::Invalid("file name content bounds"));
+            }
+            let content = &b[pos + content_off..pos + content_off + content_len];
+            file_names.push(parse_file_name(content)?);
+        } else if typ == ATTR_DATA && name_len == 0 && data.is_none() {
+            if non_res == 0 {
+                if attr_len < 0x18 {
+                    return Err(NtfsError::Invalid("resident data too short"));
+                }
+                let content_off = usize::from(le16(&b, pos + 0x14));
+                let content_len = le32(&b, pos + 0x10) as usize;
+                if content_off < 0x18
+                    || content_off
+                        .checked_add(content_len)
+                        .is_none_or(|c| c > attr_len)
+                {
+                    return Err(NtfsError::Invalid("resident data content bounds"));
+                }
+                data = Some(NtfsData {
+                    real_size: content_len as u64,
+                    runs: vec![],
+                });
+            } else if non_res == 1 {
+                if attr_len < 0x40 {
+                    return Err(NtfsError::Invalid("nonresident data too short"));
+                }
+                let runs_off = usize::from(le16(&b, pos + 0x20));
+                if runs_off < 0x40 || runs_off > attr_len {
+                    return Err(NtfsError::Invalid("data run offset"));
+                }
+                let real_size = le64(&b, pos + 0x30);
+                let runs = parse_runs(&b[pos + runs_off..pos + attr_len])?;
+                data = Some(NtfsData { real_size, runs });
+            }
+            // Other non-residency markers: skip.
+        }
+        pos += attr_len;
+    }
+
+    Ok(NtfsRecord {
+        in_use,
+        is_dir,
+        seq,
+        base_index,
+        file_names,
+        data,
+    })
+}
+
+/// Parse a resident `$FILE_NAME` attribute body (≥ 0x42 bytes).
+fn parse_file_name(c: &[u8]) -> Result<NtfsFileName, NtfsError> {
+    if c.len() < 0x42 {
+        return Err(NtfsError::Invalid("file name body too short"));
+    }
+    let parent_ref = le64(c, 0);
+    let name_units = usize::from(c[0x40]);
+    let namespace = c[0x41];
+    let need = 0x42usize.checked_add(name_units * 2);
+    let Some(need) = need else {
+        return Err(NtfsError::Invalid("file name units overflow"));
+    };
+    if need > c.len() {
+        return Err(NtfsError::Invalid("file name units past body"));
+    }
+    let units: Vec<u16> = (0..name_units)
+        .map(|i| u16::from_le_bytes([c[0x42 + i * 2], c[0x42 + i * 2 + 1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    let name: String = char::decode_utf16(units.iter().copied())
+        .map(|r| clean_char(r.unwrap_or('\u{FFFD}')))
+        .collect();
+    Ok(NtfsFileName {
+        parent_index: parent_ref & 0xFFFF_FFFF_FFFF,
+        parent_seq: (parent_ref >> 48) as u16,
+        name,
+        namespace,
+        size: le64(c, 0x30),
+    })
+}
+
+/// Replace path-hostile characters in a decoded file-name character.
+fn clean_char(c: char) -> char {
+    if c.is_control() || c == '/' || c == '\\' {
+        '_'
+    } else {
+        c
+    }
+}
+
+/// Parse a runlist (the tail of a non-resident `$DATA` attribute).
+pub fn parse_runs(buf: &[u8]) -> Result<Vec<NtfsRun>, NtfsError> {
+    let mut runs = Vec::new();
+    let mut pos = 0usize;
+    let mut prev: u64 = 0;
+    while pos < buf.len() {
+        if runs.len() >= MAX_DATA_RUNS {
+            break;
+        }
+        let hdr = buf[pos];
+        if hdr == 0 {
+            break;
+        }
+        let len_size = usize::from(hdr & 0x0F);
+        let off_size = usize::from(hdr >> 4);
+        if !(1..=8).contains(&len_size) || off_size > 8 {
+            return Err(NtfsError::Invalid("data run header"));
+        }
+        let need = 1 + len_size + off_size;
+        if pos.checked_add(need).is_none_or(|p| p > buf.len()) {
+            return Err(NtfsError::Invalid("data run truncated"));
+        }
+        let len = read_uint(buf, pos + 1, len_size);
+        if len == 0 {
+            return Err(NtfsError::Invalid("data run length"));
+        }
+        if off_size == 0 {
+            runs.push(NtfsRun {
+                lcn: None,
+                len_clusters: len,
+            });
+            pos += need;
+            continue;
+        }
+        let raw = read_uint(buf, pos + 1 + len_size, off_size);
+        let shift = 64 - off_size * 8;
+        // Sign-extend the offset field to recover negative deltas.
+        let delta = ((raw << shift) as i64) >> shift;
+        let next = prev
+            .checked_add_signed(delta)
+            .ok_or(NtfsError::Invalid("data run lcn overflow"))?;
+        runs.push(NtfsRun {
+            lcn: Some(next),
+            len_clusters: len,
+        });
+        prev = next;
+        pos += need;
+    }
+    Ok(runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Resident attribute with an 0x18-byte header (content starts at +0x18).
+    fn resident_attr(typ: u32, content: &[u8]) -> Vec<u8> {
+        let mut a = vec![0u8; 0x18 + content.len()];
+        a[0..4].copy_from_slice(&typ.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[0x10..0x14].copy_from_slice(&(content.len() as u32).to_le_bytes());
+        a[0x14..0x16].copy_from_slice(&(0x18u16).to_le_bytes());
+        a[0x18..0x18 + content.len()].copy_from_slice(content);
+        a
+    }
+
+    /// Non-resident attribute with an 0x40-byte header (runs start at +0x40).
+    fn nonres_attr(typ: u32, real_size: u64, runs: &[u8]) -> Vec<u8> {
+        let mut a = vec![0u8; 0x40 + runs.len()];
+        a[0..4].copy_from_slice(&typ.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[8] = 1;
+        a[0x20..0x22].copy_from_slice(&(0x40u16).to_le_bytes());
+        a[0x30..0x38].copy_from_slice(&real_size.to_le_bytes());
+        a[0x40..0x40 + runs.len()].copy_from_slice(runs);
+        a
+    }
+
+    /// Resident `$FILE_NAME` body: 0x42-byte header + UTF-16 name.
+    fn file_name_content(
+        parent_index: u64,
+        parent_seq: u16,
+        name: &str,
+        namespace: u8,
+        size: u64,
+    ) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut c = vec![0u8; 0x42 + units.len() * 2];
+        let parent_ref = ((parent_seq as u64) << 48) | (parent_index & 0xFFFF_FFFF_FFFF);
+        c[0..8].copy_from_slice(&parent_ref.to_le_bytes());
+        c[0x30..0x38].copy_from_slice(&size.to_le_bytes());
+        c[0x40] = units.len() as u8;
+        c[0x41] = namespace;
+        for (i, u) in units.iter().enumerate() {
+            c[0x42 + i * 2..0x44 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        c
+    }
+
+    /// Build a minimal 1024-byte record: header + attrs + terminator + fixups.
+    ///
+    /// `attr_off` is chosen by a convergent fixed-point loop so the built
+    /// record satisfies the parser's own alignment and USA bounds.
+    fn build_record(flags: u16, seq: u16, base_index: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut attr_off = 0x38usize;
+        let (mut body, size, usa_count) = loop {
+            let mut b = vec![0u8; 0x30];
+            b[0..4].copy_from_slice(b"FILE");
+            b[0x10..0x12].copy_from_slice(&seq.to_le_bytes());
+            b[0x14..0x16].copy_from_slice(&(attr_off as u16).to_le_bytes());
+            b[0x16..0x18].copy_from_slice(&flags.to_le_bytes());
+            b[0x20..0x28].copy_from_slice(&base_index.to_le_bytes());
+            b[0x04..0x06].copy_from_slice(&(0x30u16).to_le_bytes()); // usa_off
+                                                                     // Placeholder usa_count until the fixed point converges below.
+            b.resize(attr_off, 0);
+            for a in attrs {
+                b.extend_from_slice(a);
+            }
+            b.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            b.extend_from_slice(&[0u8; 4]);
+            let bytes_used = b.len();
+            let size = b.len().next_multiple_of(1024);
+            let usa_count = size / 512 + 1;
+            let needed = (0x30 + usa_count * 2).next_multiple_of(8);
+            if needed == attr_off {
+                b[0x06..0x08].copy_from_slice(&(usa_count as u16).to_le_bytes());
+                b[0x18..0x1C].copy_from_slice(&(bytes_used as u32).to_le_bytes());
+                break (b, size, usa_count);
+            }
+            attr_off = needed;
+        };
+        body.resize(size, 0);
+
+        // Stamp fixups: save each sector's last two bytes into the USA, then
+        // overwrite them with the USN. The final sector may end at body.len().
+        let usn: u16 = 0x0001;
+        body[0x30..0x32].copy_from_slice(&usn.to_le_bytes());
+        for i in 1..usa_count {
+            let target = i * 512;
+            let saved = [body[target - 2], body[target - 1]];
+            body[0x30 + i * 2..0x32 + i * 2].copy_from_slice(&saved);
+            body[target - 2..target].copy_from_slice(&usn.to_le_bytes());
+        }
+        body
+    }
+
+    fn parse(body: &[u8]) -> Result<NtfsRecord, NtfsError> {
+        parse_record(body, 512)
+    }
+
+    #[test]
+    fn parses_resident_file_name() {
+        let fn_attr = resident_attr(ATTR_FILE_NAME, &file_name_content(5, 1, "hello.txt", 1, 42));
+        let body = build_record(0x01, 1, 0, &[fn_attr]);
+        let rec = parse(&body).unwrap();
+        assert!(rec.in_use);
+        assert!(!rec.is_dir);
+        assert_eq!(rec.seq, 1);
+        assert_eq!(rec.base_index, 0);
+        assert_eq!(rec.file_names.len(), 1);
+        let n = &rec.file_names[0];
+        assert_eq!(n.parent_index, 5);
+        assert_eq!(n.parent_seq, 1);
+        assert_eq!(n.name, "hello.txt");
+        assert_eq!(n.namespace, 1);
+        assert_eq!(n.size, 42);
+        assert!(rec.data.is_none());
+    }
+
+    #[test]
+    fn parses_nonresident_data() {
+        let data_attr = nonres_attr(ATTR_DATA, 8192, &[0x11, 0x10, 0x04]);
+        let body = build_record(0x01, 1, 0, &[data_attr]);
+        let rec = parse(&body).unwrap();
+        let d = rec.data.unwrap();
+        assert_eq!(d.real_size, 8192);
+        assert_eq!(
+            d.runs,
+            vec![NtfsRun {
+                lcn: Some(4),
+                len_clusters: 16
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_resident_data() {
+        let data_attr = resident_attr(ATTR_DATA, b"hi");
+        let body = build_record(0x01, 1, 0, &[data_attr]);
+        let rec = parse(&body).unwrap();
+        let d = rec.data.unwrap();
+        assert_eq!(d.real_size, 2);
+        assert!(d.runs.is_empty());
+    }
+
+    #[test]
+    fn masks_base_index_to_48_bits() {
+        let body = build_record(0x01, 1, 0xABCD_0000_0000_1234, &[]);
+        let rec = parse(&body).unwrap();
+        assert_eq!(rec.base_index, 0x1234);
+    }
+
+    #[test]
+    fn flags_decode_in_use_and_dir() {
+        for (flags, in_use, is_dir) in [
+            (0u16, false, false),
+            (1, true, false),
+            (2, false, true),
+            (3, true, true),
+        ] {
+            let body = build_record(flags, 1, 0, &[]);
+            let rec = parse(&body).unwrap();
+            assert_eq!(rec.in_use, in_use, "flags={flags}");
+            assert_eq!(rec.is_dir, is_dir, "flags={flags}");
+        }
+    }
+
+    #[test]
+    fn hostile_name_is_sanitized() {
+        let fn_attr = resident_attr(ATTR_FILE_NAME, &file_name_content(5, 1, "a/b\\c\nd", 1, 0));
+        let body = build_record(0x01, 1, 0, &[fn_attr]);
+        let rec = parse(&body).unwrap();
+        assert_eq!(rec.file_names[0].name, "a_b_c_d");
+    }
+
+    #[test]
+    fn name_stops_at_first_nul() {
+        let fn_attr = resident_attr(ATTR_FILE_NAME, &file_name_content(5, 1, "ab\0cd", 1, 0));
+        let body = build_record(0x01, 1, 0, &[fn_attr]);
+        let rec = parse(&body).unwrap();
+        assert_eq!(rec.file_names[0].name, "ab");
+    }
+
+    #[test]
+    fn rejects_usn_mismatch() {
+        let body = build_record(0x01, 1, 0, &[]);
+        let mut bad = body.clone();
+        bad[510] ^= 0xFF;
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("fixup usn mismatch"))
+        ));
+    }
+
+    #[test]
+    fn rejects_usa_count_too_small() {
+        let mut bad = build_record(0x01, 1, 0, &[]);
+        bad[0x06..0x08].copy_from_slice(&1u16.to_le_bytes());
+        assert!(parse(&bad).is_err());
+    }
+
+    #[test]
+    fn rejects_usa_off_below_min() {
+        let mut bad = build_record(0x01, 1, 0, &[]);
+        bad[0x04..0x06].copy_from_slice(&0x20u16.to_le_bytes());
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("update sequence offset"))
+        ));
+    }
+
+    #[test]
+    fn rejects_usa_end_past_record() {
+        let mut bad = build_record(0x01, 1, 0, &[]);
+        bad[0x06..0x08].copy_from_slice(&0x7FFFu16.to_le_bytes());
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("update sequence overflow"))
+        ));
+    }
+
+    #[test]
+    fn rejects_unaligned_attr_off() {
+        let mut bad = build_record(0x01, 1, 0, &[]);
+        bad[0x14..0x16].copy_from_slice(&0x39u16.to_le_bytes());
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("attribute offset"))
+        ));
+    }
+
+    #[test]
+    fn rejects_attr_off_inside_usa() {
+        let mut bad = build_record(0x01, 1, 0, &[]);
+        bad[0x14..0x16].copy_from_slice(&0x30u16.to_le_bytes());
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("attribute offset"))
+        ));
+    }
+
+    #[test]
+    fn rejects_attr_off_past_record() {
+        let mut bad = build_record(0x01, 1, 0, &[]);
+        bad[0x14..0x16].copy_from_slice(&1024u16.to_le_bytes());
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("attribute offset"))
+        ));
+    }
+
+    #[test]
+    fn rejects_attr_len_too_small() {
+        let mut bad = build_record(0x01, 1, 0, &[resident_attr(0x10, &[])]);
+        let attr_off = 0x38usize;
+        bad[attr_off + 4..attr_off + 8].copy_from_slice(&8u32.to_le_bytes());
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("attribute length"))
+        ));
+    }
+
+    #[test]
+    fn rejects_attr_len_unaligned() {
+        let mut bad = build_record(0x01, 1, 0, &[resident_attr(0x10, &[])]);
+        let attr_off = 0x38usize;
+        bad[attr_off + 4..attr_off + 8].copy_from_slice(&17u32.to_le_bytes());
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("attribute length"))
+        ));
+    }
+
+    #[test]
+    fn rejects_attr_len_past_record() {
+        let mut bad = build_record(0x01, 1, 0, &[resident_attr(0x10, &[])]);
+        let attr_off = 0x38usize;
+        bad[attr_off + 4..attr_off + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("attribute past record"))
+        ));
+    }
+
+    #[test]
+    fn rejects_truncated_attr_header() {
+        let mut bad = build_record(0x01, 1, 0, &[resident_attr(0x10, &[])]);
+        let attr_off = 0x38usize;
+        // Claim bytes_used ends inside the first attribute's header.
+        bad[0x18..0x1C].copy_from_slice(&((attr_off + 8) as u32).to_le_bytes());
+        assert!(matches!(
+            parse(&bad),
+            Err(NtfsError::Invalid("attribute header truncated"))
+        ));
+    }
+
+    #[test]
+    fn rejects_short_file_name_attr() {
+        // $FILE_NAME resident attribute shorter than its 0x18-byte header.
+        let mut a = resident_attr(ATTR_FILE_NAME, b"x");
+        a[4..8].copy_from_slice(&16u32.to_le_bytes()); // claim 16-byte length
+        a[0x10..0x14].copy_from_slice(&0u32.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[a]);
+        assert!(parse(&body).is_err());
+    }
+
+    #[test]
+    fn rejects_short_file_name_body() {
+        // Content shorter than the 0x42-byte $FILE_NAME fixed header.
+        let fn_attr = resident_attr(ATTR_FILE_NAME, &[0u8; 0x40]);
+        let body = build_record(0x01, 1, 0, &[fn_attr]);
+        assert!(matches!(
+            parse(&body),
+            Err(NtfsError::Invalid("file name body too short"))
+        ));
+    }
+
+    #[test]
+    fn rejects_name_units_past_body() {
+        let mut c = file_name_content(5, 1, "ok", 1, 0);
+        c[0x40] = 200; // claim 200 UTF-16 units
+        let fn_attr = resident_attr(ATTR_FILE_NAME, &c);
+        let body = build_record(0x01, 1, 0, &[fn_attr]);
+        assert!(matches!(
+            parse(&body),
+            Err(NtfsError::Invalid("file name units past body"))
+        ));
+    }
+
+    #[test]
+    fn rejects_bad_content_off() {
+        let mut fn_attr = resident_attr(ATTR_FILE_NAME, &file_name_content(5, 1, "ok", 1, 0));
+        fn_attr[0x14..0x16].copy_from_slice(&0x10u16.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[fn_attr]);
+        assert!(matches!(
+            parse(&body),
+            Err(NtfsError::Invalid("file name content bounds"))
+        ));
+    }
+
+    #[test]
+    fn first_unnamed_data_wins() {
+        let a1 = nonres_attr(ATTR_DATA, 100, &[0x11, 0x01, 0x10]);
+        let a2 = nonres_attr(ATTR_DATA, 200, &[0x11, 0x01, 0x30]);
+        let body = build_record(0x01, 1, 0, &[a1, a2]);
+        let rec = parse(&body).unwrap();
+        assert_eq!(rec.data.unwrap().real_size, 100);
+    }
+
+    #[test]
+    fn named_data_stream_is_ignored() {
+        let mut a = nonres_attr(ATTR_DATA, 100, &[0x11, 0x01, 0x10]);
+        a[9] = 1; // name length > 0 → alternate stream
+        let body = build_record(0x01, 1, 0, &[a]);
+        let rec = parse(&body).unwrap();
+        assert!(rec.data.is_none());
+    }
+
+    #[test]
+    fn parse_runs_multi_and_sparse() {
+        let runs = parse_runs(&[0x11, 0x04, 0x10, 0x11, 0x02, 0x08]).unwrap();
+        assert_eq!(
+            runs,
+            vec![
+                NtfsRun {
+                    lcn: Some(0x10),
+                    len_clusters: 4
+                },
+                NtfsRun {
+                    lcn: Some(0x18),
+                    len_clusters: 2
+                },
+            ]
+        );
+        let sparse = parse_runs(&[0x01, 0x03, 0x11, 0x01, 0x10]).unwrap();
+        assert_eq!(
+            sparse,
+            vec![
+                NtfsRun {
+                    lcn: None,
+                    len_clusters: 3
+                },
+                NtfsRun {
+                    lcn: Some(0x10),
+                    len_clusters: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_runs_negative_delta() {
+        // First run needs a 2-byte offset: 0x00C8 = 200 (1-byte 0xC8 would
+        // sign-extend to -56). Second: 0xCE = -50 → LCN 150.
+        let runs = parse_runs(&[0x21, 0x01, 0xC8, 0x00, 0x11, 0x01, 0xCE]).unwrap();
+        assert_eq!(runs[0].lcn, Some(200));
+        assert_eq!(runs[1].lcn, Some(150));
+    }
+
+    #[test]
+    fn parse_runs_lcn_underflow_is_error() {
+        // prev = 0, delta = i64::MIN via 0x80 shift → checked_add_signed fails.
+        // First run sets prev = 0; second run needs two entries.
+        let mut two = vec![0x11, 0x01, 0x80, 0x11, 0x01, 0x80];
+        two[2] = 0x80;
+        two[5] = 0x80;
+        assert!(matches!(
+            parse_runs(&two),
+            Err(NtfsError::Invalid("data run lcn overflow"))
+        ));
+    }
+
+    #[test]
+    fn parse_runs_zero_length_is_error() {
+        assert!(matches!(
+            parse_runs(&[0x11, 0x00, 0x01]),
+            Err(NtfsError::Invalid("data run length"))
+        ));
+    }
+
+    #[test]
+    fn parse_runs_zero_len_size_is_error() {
+        assert!(matches!(
+            parse_runs(&[0x10, 0x01]),
+            Err(NtfsError::Invalid("data run header"))
+        ));
+    }
+
+    #[test]
+    fn parse_runs_off_size_gt_8_is_error() {
+        assert!(matches!(
+            parse_runs(&[0x91, 0x01]),
+            Err(NtfsError::Invalid("data run header"))
+        ));
+    }
+
+    #[test]
+    fn parse_runs_truncated_is_error() {
+        assert!(matches!(
+            parse_runs(&[0x11]),
+            Err(NtfsError::Invalid("data run truncated"))
+        ));
+    }
+
+    #[test]
+    fn parse_runs_caps_at_max() {
+        let mut buf = vec![0x11, 0x01, 0x01];
+        for _ in 0..4100 {
+            buf.extend_from_slice(&[0x11, 0x01, 0x01]);
+        }
+        let runs = parse_runs(&buf).unwrap();
+        assert_eq!(runs.len(), MAX_DATA_RUNS);
+    }
+
+    #[test]
+    fn record_attribute_count_caps() {
+        let fn_attr = resident_attr(ATTR_FILE_NAME, &file_name_content(5, 1, "n", 1, 0));
+        let mut attrs = vec![fn_attr];
+        for _ in 0..70 {
+            attrs.push(resident_attr(0x10, &[])); // $STANDARD_INFORMATION, empty
+        }
+        let body = build_record(0x01, 1, 0, &attrs);
+        let rec = parse(&body).unwrap();
+        assert_eq!(rec.file_names.len(), 1);
+    }
+
+    #[test]
+    fn garbage_records_never_panic() {
+        // xorshift32: deterministic, fast; force "FILE" magic + plausible USA
+        // fields on half the inputs to reach the fixup/attribute paths.
+        let mut state: u32 = 0x2E05_D17E;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..2000 {
+            let len = (next() % 1500) as usize;
+            let mut buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if len >= 4 && next() % 2 == 0 {
+                buf[0..4].copy_from_slice(b"FILE");
+                if len >= 0x18 {
+                    // Plausible-looking USA: offset 0x30, count covering the record.
+                    let usa_count = (len / 512 + 1) as u16;
+                    buf[0x04..0x06].copy_from_slice(&0x30u16.to_le_bytes());
+                    buf[0x06..0x08].copy_from_slice(&usa_count.to_le_bytes());
+                }
+            }
+            let _ = parse_record(&buf, 512);
+            let _ = parse_record(&buf, 0);
+            let _ = parse_runs(&buf);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_magic() {
+        let mut body = build_record(0x01, 1, 0, &[]);
+        body[0..4].copy_from_slice(b"XILE");
+        assert!(matches!(
+            parse(&body),
+            Err(NtfsError::Invalid("record magic"))
+        ));
+    }
+}

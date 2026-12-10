@@ -7,6 +7,8 @@ use mdrs_engine::fat32::{parse_boot_sector, Fat32BootSector};
 use mdrs_engine::fat32_recover::{recover_deleted_contiguous_guess, recover_live};
 use mdrs_engine::fat32_scan::{scan, Confidence};
 use mdrs_engine::fs_detect::{detect_filesystem, FilesystemKind};
+use mdrs_engine::ntfs::parse_boot_sector as parse_ntfs_boot_sector;
+use mdrs_engine::ntfs_scan::scan as ntfs_scan;
 use mdrs_engine::scan_types::ScanResult;
 use mdrs_ports::discovery::{self, DeviceSelection};
 use mdrs_ports::{FileDevice, ReadOnlyDevice};
@@ -35,7 +37,7 @@ fn open_target(dev: &dyn ReadOnlyDevice) -> Result<Target, String> {
                     .map_err(|e| format!("not a valid exFAT volume: {e}"))?;
                 return Ok(Target::ExFat(bs));
             }
-            FilesystemKind::Ntfs => return Err("NTFS is not supported yet".into()),
+            FilesystemKind::Ntfs => return Err("NTFS recovery is not supported yet".into()),
             FilesystemKind::Unknown => return Err("unknown filesystem".into()),
             FilesystemKind::Fat32 => {}
         }
@@ -105,34 +107,33 @@ fn print_scan(list: &[ScanResult]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn scan_and_print(dev: &dyn ReadOnlyDevice) -> ExitCode {
+fn scan_results(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, String> {
     let mut b = [0u8; 512];
-    if let Err(e) = dev.read_at(0, &mut b) {
-        return fail(&format!("cannot read boot sector: {e}"));
-    }
+    dev.read_at(0, &mut b)
+        .map_err(|e| format!("cannot read boot sector: {e}"))?;
     match detect_filesystem(&b) {
         FilesystemKind::Fat32 => {
-            let bs = match parse_boot_sector(dev) {
-                Ok(bs) => bs,
-                Err(e) => return fail(&format!("not a valid FAT32 volume: {e}")),
-            };
-            match scan(dev, &bs) {
-                Ok(list) => print_scan(&list),
-                Err(e) => fail(&format!("scan failed: {e}")),
-            }
+            let bs =
+                parse_boot_sector(dev).map_err(|e| format!("not a valid FAT32 volume: {e}"))?;
+            scan(dev, &bs).map_err(|e| format!("scan failed: {e}"))
         }
         FilesystemKind::ExFat => {
-            let bs = match parse_exfat_boot_sector(dev) {
-                Ok(bs) => bs,
-                Err(e) => return fail(&format!("not a valid exFAT volume: {e}")),
-            };
-            match exfat_scan(dev, &bs) {
-                Ok(list) => print_scan(&list),
-                Err(e) => fail(&format!("scan failed: {e}")),
-            }
+            let bs = parse_exfat_boot_sector(dev)
+                .map_err(|e| format!("not a valid exFAT volume: {e}"))?;
+            exfat_scan(dev, &bs).map_err(|e| format!("scan failed: {e}"))
         }
-        FilesystemKind::Ntfs => fail("NTFS scan is not implemented yet"),
-        FilesystemKind::Unknown => fail("unknown filesystem (run detect on the image)"),
+        FilesystemKind::Ntfs => {
+            parse_ntfs_boot_sector(dev).map_err(|e| format!("not a valid NTFS volume: {e}"))?;
+            ntfs_scan(dev).map_err(|e| format!("scan failed: {e}"))
+        }
+        FilesystemKind::Unknown => Err("unknown filesystem (run detect on the image)".into()),
+    }
+}
+
+fn scan_and_print(dev: &dyn ReadOnlyDevice) -> ExitCode {
+    match scan_results(dev) {
+        Ok(list) => print_scan(&list),
+        Err(e) => fail(&e),
     }
 }
 
@@ -495,7 +496,30 @@ mod tests {
         v[3..11].copy_from_slice(b"NTFS    ");
         let dev = MemoryDevice::new(v);
         let err = open_target(&dev).unwrap_err();
-        assert!(err.contains("NTFS is not supported"), "{err}");
+        assert!(err.contains("NTFS recovery is not supported"), "{err}");
+    }
+
+    #[test]
+    fn scan_results_dispatches_ntfs() {
+        let mut v = vec![0u8; BPS];
+        v[3..11].copy_from_slice(b"NTFS    ");
+        v[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        v[0x0D] = 1;
+        v[0x28..0x30].copy_from_slice(&256u64.to_le_bytes());
+        v[0x30..0x38].copy_from_slice(&100u64.to_le_bytes());
+        v[0x38..0x40].copy_from_slice(&4u64.to_le_bytes());
+        v[0x40] = 2;
+        v[510] = 0x55;
+        v[511] = 0xAA;
+        let dev = MemoryDevice::new(v);
+        let err = scan_results(&dev).unwrap_err();
+        assert!(!err.contains("not supported"), "{err}");
+        assert!(!err.contains("not implemented"), "{err}");
+        assert!(!err.contains("unknown filesystem"), "{err}");
+        assert!(
+            err.contains("scan failed") || err.contains("not a valid NTFS"),
+            "{err}"
+        );
     }
 
     #[test]

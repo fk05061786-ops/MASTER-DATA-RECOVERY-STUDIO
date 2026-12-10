@@ -1,4 +1,4 @@
-# Status (milestone M3 in progress; FAT32 + exFAT recovery, exFAT detection/parsing/scan)
+# Status (milestone M3 in progress; FAT32 + exFAT recovery, exFAT + NTFS detection/parsing/scan)
 
 ## Verified (Linux ARM / Termux)
 - M1: FAT32 boot sector, directory entries, long file names (LFN), cluster chains, recursive scan
@@ -31,7 +31,17 @@
   FAT32 arms keep the 4 GiB limit); deleted output still prints "NOT verified";
   `recover --device` exFAT branch compile-verified only (discovery unavailable in proot),
   its detect logic covered by `open_target` unit tests
-- 86 engine + 25 ports + 6 engine E2E + 10 CLI unit + 5 CLI binary tests (132 total),
+- M3 Step 4: NTFS boot sector/BPB validation (`ntfs::parse_boot_sector`: magic, 0x55AA,
+  bps/spc bounds, cluster/MFT geometry with checked math) + MFT record parsing
+  (`ntfs_mft`: fixups against pristine buffer, attribute walk with bounds/alignment caps,
+  resident `$FILE_NAME` + non-resident `$DATA` runs with signed-delta decode and
+  checked-add LCNs, hostile-name sanitization, record/attribute/run caps so corrupt
+  input never panics) + `ntfs_scan::scan` (MFT table via `$DATA` runs, parent-chain
+  path building with cycle/depth caps, live + deleted entries, Win32-name ranking,
+  broken parents/corrupt records skipped not fatal); CLI `scan` NTFS arm dispatches
+  through shared `scan_results` (boot parse first, then scan; "not supported" only
+  for `recover`)
+- 146 engine + 25 ports + 6 engine E2E + 11 CLI unit + 5 CLI binary tests (193 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
 - `cargo check --workspace --target x86_64-pc-windows-msvc` passes (compile-only)
@@ -45,7 +55,9 @@
 ## NOT verified / not done
 - Anything on Windows hardware or physical devices (no Windows build executed locally,
   no physical device access); cross-target check attempted separately if toolchain allows
-- NTFS beyond detection
+- NTFS recovery (`ntfs_recover`, Step 5) — `recover` on NTFS still refuses with
+  "NTFS recovery is not supported yet"; no `$ATTRIBUTE_LIST`, named streams, or index
+  ($I30) parsing; `ScanResult.first_cluster` is u32 (LCNs ≥ 2^32 not representable)
 - File carving, deep scan
 - Fragmented or overwritten deleted files (guess may be wrong)
 - exFAT upcase-table name hash (checksum_ok flag only; hash not verified)

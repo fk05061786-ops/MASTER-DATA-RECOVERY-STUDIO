@@ -1,0 +1,712 @@
+//! NTFS scan: walk the MFT and emit `ScanResult` rows for named base files.
+//!
+//! Untrusted input: record sizes, run lengths, and MFT extents come from the
+//! disk. Every offset is bounds-checked, arithmetic is checked, and the walk
+//! is depth-limited (`MAX_DEPTH`) and entry-capped (`MAX_ENTRIES`).
+
+use super::ntfs::{parse_boot_sector, NtfsBootSector, NtfsError};
+use super::ntfs_mft::{parse_record, NtfsFileName, NtfsRecord, NtfsRun};
+use super::scan_types::{Confidence, ScanResult, MAX_DEPTH, MAX_ENTRIES};
+use mdrs_ports::ReadOnlyDevice;
+use std::collections::HashSet;
+
+/// A contiguous piece of the MFT on disk.
+#[derive(Debug, PartialEq, Eq)]
+struct Segment {
+    abs_start: u64,
+    len: u64,
+    rel_start: u64,
+}
+
+/// MFT layout as a set of dense segments covering `[0, total)` of the MFT.
+#[derive(Debug)]
+struct Layout {
+    segs: Vec<Segment>,
+    total: u64,
+}
+
+impl Layout {
+    /// Map a relative MFT offset to the segment containing it.
+    fn seg_for(&self, rel: u64) -> Option<&Segment> {
+        let i = self.segs.partition_point(|s| s.rel_start <= rel);
+        let s = self.segs.get(i.wrapping_sub(1))?;
+        if rel < s.rel_start + s.len {
+            Some(s)
+        } else {
+            None
+        }
+    }
+}
+
+/// Map relative MFT range to absolute device bytes, reading through segments.
+fn read_range(
+    dev: &dyn ReadOnlyDevice,
+    lay: &Layout,
+    rel_start: u64,
+    len: u64,
+) -> Result<Vec<u8>, NtfsError> {
+    let mut out = Vec::new();
+    let mut rel = rel_start;
+    let mut remaining = len;
+    while remaining > 0 {
+        let seg = lay
+            .seg_for(rel)
+            .ok_or(NtfsError::Invalid("mft offset outside layout"))?;
+        let off = rel - seg.rel_start;
+        let take = remaining.min(seg.len - off);
+        let abs = seg
+            .abs_start
+            .checked_add(off)
+            .ok_or(NtfsError::Invalid("abs offset overflow"))?;
+        let n = usize::try_from(take).map_err(|_| NtfsError::Invalid("range too large"))?;
+        let mut chunk = vec![0u8; n];
+        dev.read_at(abs, &mut chunk)?;
+        out.extend_from_slice(&chunk);
+        rel = rel
+            .checked_add(take)
+            .ok_or(NtfsError::Invalid("rel offset overflow"))?;
+        remaining -= take;
+    }
+    Ok(out)
+}
+
+/// Build the MFT layout from the base record's data runs.
+fn build_layout(runs: &[NtfsRun], bs: &NtfsBootSector) -> Result<Layout, NtfsError> {
+    let cs = u64::from(bs.cluster_size);
+    let total_clusters = bs.total_sectors / u64::from(bs.sectors_per_cluster);
+    let device_size = bs
+        .total_sectors
+        .checked_mul(u64::from(bs.bytes_per_sector))
+        .ok_or(NtfsError::Invalid("device size overflow"))?;
+    let mut segs = Vec::new();
+    let mut rel: u64 = 0;
+    for r in runs {
+        let lcn = r.lcn.ok_or(NtfsError::Invalid("sparse mft run"))?;
+        let end_lcn = lcn
+            .checked_add(r.len_clusters)
+            .ok_or(NtfsError::Invalid("mft lcn overflow"))?;
+        if end_lcn > total_clusters {
+            return Err(NtfsError::Invalid("mft run past volume"));
+        }
+        let abs = lcn
+            .checked_mul(cs)
+            .ok_or(NtfsError::Invalid("mft abs overflow"))?;
+        let len = r
+            .len_clusters
+            .checked_mul(cs)
+            .ok_or(NtfsError::Invalid("mft len overflow"))?;
+        segs.push(Segment {
+            abs_start: abs,
+            len,
+            rel_start: rel,
+        });
+        rel = rel
+            .checked_add(len)
+            .ok_or(NtfsError::Invalid("mft total overflow"))?;
+    }
+    if rel == 0 || rel > device_size {
+        return Err(NtfsError::Invalid("mft size outside volume"));
+    }
+    Ok(Layout { segs, total: rel })
+}
+
+/// Parse one MFT record from a full record-sized buffer.
+fn parse_one(buf: &[u8], sector_size: u16) -> Option<NtfsRecord> {
+    parse_record(buf, sector_size).ok()
+}
+
+/// Read the record table (None = corrupt/unreadable record).
+fn read_table(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    lay: &Layout,
+    rec_size: u64,
+    count: u64,
+) -> Result<Vec<Option<NtfsRecord>>, NtfsError> {
+    let n = usize::try_from(count).map_err(|_| NtfsError::Invalid("too many records"))?;
+    let rec_len = usize::try_from(rec_size).map_err(|_| NtfsError::Invalid("record too large"))?;
+    let mut table = Vec::with_capacity(n);
+    for i in 0..n {
+        let rel = u64::try_from(i)
+            .ok()
+            .and_then(|i| i.checked_mul(rec_size))
+            .ok_or(NtfsError::Invalid("record offset overflow"))?;
+        let buf = read_range(dev, lay, rel, rec_size)?;
+        debug_assert_eq!(buf.len(), rec_len);
+        table.push(parse_one(&buf, bs.bytes_per_sector));
+    }
+    Ok(table)
+}
+
+/// Pick the best-ranked name among aliases that share a parent.
+/// Windows32 > POSIX > DOS/Win32DOS > other, first-seen wins ties.
+fn rank(n: &NtfsFileName) -> u8 {
+    match n.namespace {
+        0 | 1 => 0, // Win32 / Win32+DOS (or POSIX when both empty)
+        3 => 1,     // POSIX
+        2 => 2,     // DOS (8.3)
+        _ => 3,     // unknown namespaces rank last
+    }
+}
+
+/// Build a full path from a first component's parent up to the root (MFT 5).
+/// Returns None on any inconsistency (bad index, seq mismatch, cycle, depth).
+fn build_path(first: &NtfsFileName, table: &[Option<NtfsRecord>]) -> Option<String> {
+    let mut names = vec![first.name.clone()];
+    let mut idx = first.parent_index;
+    let mut seq = first.parent_seq;
+    let mut visited = HashSet::new();
+    let mut depth = 0usize;
+    loop {
+        let rec = table.get(usize::try_from(idx).ok()?)?.as_ref()?;
+        if rec.seq != seq {
+            return None;
+        }
+        if idx == 5 {
+            names.reverse();
+            return Some(format!("/{}", names.join("/")));
+        }
+        if !visited.insert(idx) {
+            return None; // cycle
+        }
+        depth += 1;
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        let n = by_parent_best(&rec.file_names)?;
+        names.push(n.name.clone());
+        idx = n.parent_index;
+        seq = n.parent_seq;
+    }
+}
+
+/// Best-ranked name for walking up the directory chain.
+fn by_parent_best(names: &[NtfsFileName]) -> Option<&NtfsFileName> {
+    names.iter().min_by_key(|n| rank(n))
+}
+
+/// Scan an NTFS volume: read the MFT and emit rows for named base files.
+///
+/// Live entries get `Confidence::Live`; deleted ones get
+/// `Confidence::BestEffortGuess`. Paths are best-effort: entries whose
+/// parent chain cannot be verified are skipped rather than guessed.
+pub fn scan(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, NtfsError> {
+    let bs = parse_boot_sector(dev)?;
+
+    let rec_size = u64::from(bs.mft_record_size);
+    let cs = u64::from(bs.cluster_size);
+    let mft_abs = bs
+        .mft_lcn
+        .checked_mul(cs)
+        .ok_or(NtfsError::Invalid("mft abs overflow"))?;
+    let mut rec0 = vec![0u8; bs.mft_record_size as usize];
+    dev.read_at(mft_abs, &mut rec0)?;
+    let base = parse_record(&rec0, bs.bytes_per_sector)?;
+
+    let data = base
+        .data
+        .as_ref()
+        .ok_or(NtfsError::Invalid("base record has no data"))?;
+    if data.runs.is_empty() || data.runs.iter().any(|r| r.lcn.is_none()) {
+        return Err(NtfsError::Invalid("base record data runs invalid"));
+    }
+    // The first run must match the boot sector's MFT LCN (self-consistency).
+    if data.runs[0].lcn != Some(bs.mft_lcn) {
+        return Err(NtfsError::Invalid("mft lcn mismatch"));
+    }
+    let lay = build_layout(&data.runs, &bs)?;
+
+    let usable = data.real_size.min(lay.total);
+    let count = (usable / rec_size).min(MAX_ENTRIES as u64);
+    if count == 0 {
+        return Err(NtfsError::Invalid("empty mft"));
+    }
+    let table = read_table(dev, &bs, &lay, rec_size, count)?;
+
+    // Root directory must be present and parseable.
+    table
+        .get(5)
+        .and_then(Option::as_ref)
+        .ok_or(NtfsError::Invalid("missing root directory record"))?;
+
+    // Emit one row per (record, parent) pair: DOS/Win32 aliases of the same
+    // file under one parent collapse to the best-ranked name; hard links under
+    // different parents each get a path.
+    let mut out = Vec::new();
+    for rec in table.iter().flatten() {
+        if rec.base_index != 0 || rec.is_dir || rec.file_names.is_empty() {
+            continue;
+        }
+        let mut by_parent: Vec<&NtfsFileName> = Vec::new();
+        for n in &rec.file_names {
+            match by_parent
+                .iter_mut()
+                .find(|b| b.parent_index == n.parent_index)
+            {
+                Some(slot) => {
+                    if rank(n) < rank(slot) {
+                        *slot = n;
+                    }
+                }
+                None => by_parent.push(n),
+            }
+        }
+        for name in by_parent {
+            let Some(path) = build_path(name, &table) else {
+                continue;
+            };
+            if out.len() >= MAX_ENTRIES {
+                return Ok(out);
+            }
+            let size = rec.data.as_ref().map(|d| d.real_size).unwrap_or(name.size);
+            let first_cluster = rec
+                .data
+                .as_ref()
+                .and_then(|d| d.runs.iter().find_map(|r| r.lcn))
+                .and_then(|l| u32::try_from(l).ok())
+                .unwrap_or(0);
+            out.push(ScanResult {
+                path,
+                size,
+                first_cluster,
+                is_deleted: !rec.in_use,
+                confidence: if rec.in_use {
+                    Confidence::Live
+                } else {
+                    Confidence::BestEffortGuess
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdrs_ports::MemoryDevice;
+
+    // --- fixture helpers -------------------------------------------------
+
+    fn resident_attr(typ: u32, content: &[u8]) -> Vec<u8> {
+        let mut a = vec![0u8; 0x18 + content.len()];
+        a[0..4].copy_from_slice(&typ.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[0x10..0x14].copy_from_slice(&(content.len() as u32).to_le_bytes());
+        a[0x14..0x16].copy_from_slice(&(0x18u16).to_le_bytes());
+        a[0x18..0x18 + content.len()].copy_from_slice(content);
+        a
+    }
+
+    fn nonres_attr(typ: u32, real_size: u64, runs: &[u8]) -> Vec<u8> {
+        let mut a = vec![0u8; 0x40 + runs.len()];
+        a[0..4].copy_from_slice(&typ.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[8] = 1;
+        a[0x20..0x22].copy_from_slice(&(0x40u16).to_le_bytes());
+        a[0x30..0x38].copy_from_slice(&real_size.to_le_bytes());
+        a[0x40..0x40 + runs.len()].copy_from_slice(runs);
+        a
+    }
+
+    fn file_name_content(
+        parent_index: u64,
+        parent_seq: u16,
+        name: &str,
+        namespace: u8,
+        size: u64,
+    ) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut c = vec![0u8; 0x42 + units.len() * 2];
+        let parent_ref = ((parent_seq as u64) << 48) | (parent_index & 0xFFFF_FFFF_FFFF);
+        c[0..8].copy_from_slice(&parent_ref.to_le_bytes());
+        c[0x30..0x38].copy_from_slice(&size.to_le_bytes());
+        c[0x40] = units.len() as u8;
+        c[0x41] = namespace;
+        for (i, u) in units.iter().enumerate() {
+            c[0x42 + i * 2..0x44 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        c
+    }
+
+    /// Build a 1024-byte MFT record with fixups (same scheme as ntfs_mft tests).
+    fn build_record(flags: u16, seq: u16, base_index: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
+        let mut attr_off = 0x38usize;
+        let (mut body, size, usa_count) = loop {
+            let mut b = vec![0u8; 0x30];
+            b[0..4].copy_from_slice(b"FILE");
+            b[0x10..0x12].copy_from_slice(&seq.to_le_bytes());
+            b[0x14..0x16].copy_from_slice(&(attr_off as u16).to_le_bytes());
+            b[0x16..0x18].copy_from_slice(&flags.to_le_bytes());
+            b[0x20..0x28].copy_from_slice(&base_index.to_le_bytes());
+            b[0x04..0x06].copy_from_slice(&(0x30u16).to_le_bytes());
+            b.resize(attr_off, 0);
+            for a in attrs {
+                b.extend_from_slice(a);
+            }
+            b.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            b.extend_from_slice(&[0u8; 4]);
+            let bytes_used = b.len();
+            let size = b.len().next_multiple_of(1024);
+            let usa_count = size / 512 + 1;
+            let needed = (0x30 + usa_count * 2).next_multiple_of(8);
+            if needed == attr_off {
+                b[0x06..0x08].copy_from_slice(&(usa_count as u16).to_le_bytes());
+                b[0x18..0x1C].copy_from_slice(&(bytes_used as u32).to_le_bytes());
+                break (b, size, usa_count);
+            }
+            attr_off = needed;
+        };
+        body.resize(size, 0);
+        let usn: u16 = 0x0001;
+        body[0x30..0x32].copy_from_slice(&usn.to_le_bytes());
+        for i in 1..usa_count {
+            let target = i * 512;
+            let saved = [body[target - 2], body[target - 1]];
+            body[0x30 + i * 2..0x32 + i * 2].copy_from_slice(&saved);
+            body[target - 2..target].copy_from_slice(&usn.to_le_bytes());
+        }
+        body
+    }
+
+    const BPS: u16 = 512;
+    const REC: usize = 1024;
+    const MFT_LCN: u64 = 100;
+    const MFT_BYTES: usize = 16 * REC; // 16 records
+
+    /// Build the standard fixture image (256 sectors × 512 = 131072 bytes).
+    fn fixture_image() -> Vec<u8> {
+        let mut img = vec![0u8; 256 * 512];
+        // Boot sector.
+        img[3..11].copy_from_slice(b"NTFS    ");
+        img[0x0B..0x0D].copy_from_slice(&BPS.to_le_bytes());
+        img[0x0D] = 1; // sectors per cluster
+        img[0x28..0x30].copy_from_slice(&256u64.to_le_bytes()); // total sectors
+        img[0x30..0x38].copy_from_slice(&MFT_LCN.to_le_bytes());
+        img[0x38..0x40].copy_from_slice(&4u64.to_le_bytes()); // mftmirr
+                                                              // Positive cpr: 2 clusters × 512 = 1024-byte records.
+        img[0x40] = 2;
+        img[0x1FE] = 0x55;
+        img[0x1FF] = 0xAA;
+
+        // Record 0: $MFT, flags 0x01, non-resident $DATA covering the MFT itself.
+        let r0 = build_record(
+            0x01,
+            1,
+            0,
+            &[nonres_attr(
+                0x80,
+                MFT_BYTES as u64,
+                &[0x11, 0x20, 0x64, 0x00],
+            )], // len=0x20, lcn=0x64=100
+        );
+        img[MFT_LCN as usize * 512..MFT_LCN as usize * 512 + REC].copy_from_slice(&r0);
+
+        // Record 5: root directory ".", flags 0x03.
+        let r5 = build_record(
+            0x03,
+            1,
+            0,
+            &[resident_attr(0x30, &file_name_content(5, 1, ".", 1, 0))],
+        );
+        write_rec(&mut img, 5, &r5);
+
+        // Record 6: LIVE.TXT (live, parent 5, LCN 200).
+        let r6 = build_record(
+            0x01,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "LIVE.TXT", 1, 5)),
+                nonres_attr(0x80, 5, &[0x21, 0x01, 0xC8, 0x00]), // len=1, 2-byte lcn=200
+            ],
+        );
+        write_rec(&mut img, 6, &r6);
+
+        // Record 7: GONE.TXT (deleted, parent 5, LCN 201).
+        let r7 = build_record(
+            0x00,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "GONE.TXT", 1, 5)),
+                nonres_attr(0x80, 5, &[0x21, 0x01, 0xC9, 0x00]), // len=1, 2-byte lcn=201
+            ],
+        );
+        write_rec(&mut img, 7, &r7);
+
+        // Record 8: DOCS directory, flags 0x03.
+        let r8 = build_record(
+            0x03,
+            1,
+            0,
+            &[resident_attr(0x30, &file_name_content(5, 1, "DOCS", 1, 0))],
+        );
+        write_rec(&mut img, 8, &r8);
+
+        // Record 9: DOCS/CHILD.TXT (live, resident data "kid!").
+        let r9 = build_record(
+            0x01,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(8, 1, "CHILD.TXT", 1, 4)),
+                resident_attr(0x80, b"kid!"),
+            ],
+        );
+        write_rec(&mut img, 9, &r9);
+
+        img
+    }
+
+    fn write_rec(img: &mut [u8], idx: usize, rec: &[u8]) {
+        let off = MFT_LCN as usize * 512 + idx * REC;
+        img[off..off + REC].copy_from_slice(rec);
+    }
+
+    #[test]
+    fn scan_fixture_emits_three_entries() {
+        let dev = MemoryDevice::new(fixture_image());
+        let out = scan(&dev).unwrap();
+        assert_eq!(out.len(), 3, "{out:?}");
+
+        let live = out.iter().find(|r| r.path == "/LIVE.TXT").expect("live");
+        assert_eq!(live.size, 5);
+        assert_eq!(live.first_cluster, 200);
+        assert!(!live.is_deleted);
+        assert_eq!(live.confidence, Confidence::Live);
+
+        let gone = out.iter().find(|r| r.path == "/GONE.TXT").expect("gone");
+        assert_eq!(gone.size, 5);
+        assert_eq!(gone.first_cluster, 201);
+        assert!(gone.is_deleted);
+        assert_eq!(gone.confidence, Confidence::BestEffortGuess);
+
+        let child = out
+            .iter()
+            .find(|r| r.path == "/DOCS/CHILD.TXT")
+            .expect("child");
+        assert_eq!(child.size, 4);
+        assert_eq!(child.first_cluster, 0); // resident
+        assert!(!child.is_deleted);
+        assert_eq!(child.confidence, Confidence::Live);
+    }
+
+    #[test]
+    fn corrupt_record_is_skipped_not_fatal() {
+        let mut img = fixture_image();
+        // Clobber record 6 (LIVE.TXT) body but keep it inside the MFT.
+        let off = MFT_LCN as usize * 512 + 6 * REC;
+        img[off..off + REC].fill(0xAA);
+        let dev = MemoryDevice::new(img);
+        let out = scan(&dev).unwrap();
+        assert!(out.iter().all(|r| r.path != "/LIVE.TXT"));
+        // Other entries still found.
+        assert!(out.iter().any(|r| r.path == "/GONE.TXT"));
+    }
+
+    #[test]
+    fn missing_root_is_error() {
+        let mut img = fixture_image();
+        let off = MFT_LCN as usize * 512 + 5 * REC;
+        img[off..off + REC].fill(0);
+        let dev = MemoryDevice::new(img);
+        assert!(matches!(
+            scan(&dev),
+            Err(NtfsError::Invalid("missing root directory record"))
+        ));
+    }
+
+    #[test]
+    fn corrupt_base_record_is_error() {
+        let mut img = fixture_image();
+        let off = MFT_LCN as usize * 512;
+        img[off..off + 4].copy_from_slice(b"XXXX");
+        let dev = MemoryDevice::new(img);
+        assert!(scan(&dev).is_err());
+    }
+
+    #[test]
+    fn broken_parent_chain_skips_entry() {
+        let mut img = fixture_image();
+        // Point LIVE.TXT's name at parent 99 (no record there).
+        let fn_body = file_name_content(99, 1, "LIVE.TXT", 1, 5);
+        let attr = resident_attr(0x30, &fn_body);
+        let r6 = build_record(
+            0x01,
+            1,
+            0,
+            &[attr, nonres_attr(0x80, 5, &[0x21, 0x01, 0xC8, 0x00])],
+        );
+        write_rec(&mut img, 6, &r6);
+        let dev = MemoryDevice::new(img);
+        let out = scan(&dev).unwrap();
+        assert!(out.iter().all(|r| r.path != "/LIVE.TXT"));
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn parent_cycle_skips_entry() {
+        let mut img = fixture_image();
+        // Make DOCS' parent itself (8 → 8): CHILD.TXT walk hits visited-set.
+        let r8 = build_record(
+            0x03,
+            1,
+            0,
+            &[resident_attr(0x30, &file_name_content(8, 1, "DOCS", 1, 0))],
+        );
+        write_rec(&mut img, 8, &r8);
+        let dev = MemoryDevice::new(img);
+        let out = scan(&dev).unwrap();
+        assert!(out.iter().all(|r| !r.path.contains("CHILD")));
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn hard_link_two_parents_emits_two_paths() {
+        let mut img = fixture_image();
+        // Two $FILE_NAME attributes on record 6: parent 5 and parent 8.
+        let r6 = build_record(
+            0x01,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "LINK.TXT", 1, 5)),
+                resident_attr(0x30, &file_name_content(8, 1, "LINK2.TXT", 1, 5)),
+                nonres_attr(0x80, 5, &[0x21, 0x01, 0xC8, 0x00]),
+            ],
+        );
+        write_rec(&mut img, 6, &r6);
+        // Remove LIVE/GONE so counts stay predictable: rewrite 6 already done;
+        // records 7 stays GONE.TXT.
+        let dev = MemoryDevice::new(img);
+        let out = scan(&dev).unwrap();
+        assert!(out.iter().any(|r| r.path == "/LINK.TXT"), "{out:?}");
+        assert!(out.iter().any(|r| r.path == "/DOCS/LINK2.TXT"), "{out:?}");
+    }
+
+    #[test]
+    fn namespace_rank_prefers_win32_over_dos() {
+        // Same parent, same file: DOS short name vs Win32 long name.
+        let dos = NtfsFileName {
+            parent_index: 5,
+            parent_seq: 1,
+            name: "LIVE~1.TXT".into(),
+            namespace: 2,
+            size: 5,
+        };
+        let win32 = NtfsFileName {
+            parent_index: 5,
+            parent_seq: 1,
+            name: "LIVE.TXT".into(),
+            namespace: 1,
+            size: 5,
+        };
+        assert!(rank(&win32) < rank(&dos));
+        let names = vec![
+            NtfsFileName {
+                namespace: 2,
+                name: "A~1".into(),
+                parent_index: 5,
+                parent_seq: 1,
+                size: 0,
+            },
+            NtfsFileName {
+                namespace: 1,
+                name: "AAAA".into(),
+                parent_index: 5,
+                parent_seq: 1,
+                size: 0,
+            },
+        ];
+        assert_eq!(by_parent_best(&names).unwrap().name, "AAAA");
+    }
+
+    #[test]
+    fn garbage_image_never_panics() {
+        let mut state: u32 = 0xC0FF_EE11;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..300 {
+            let len = 512 + (next() % 4096) as usize;
+            let mut buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if next() % 2 == 0 {
+                buf[3..11].copy_from_slice(b"NTFS    ");
+                buf[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+                buf[0x0D] = 1;
+                buf[0x28..0x30].copy_from_slice(&(len as u64 / 512).to_le_bytes());
+                buf[0x30..0x38].copy_from_slice(&1u64.to_le_bytes()); // mft_lcn
+                buf[0x40] = 2;
+                buf[0x1FE] = 0x55;
+                buf[0x1FF] = 0xAA;
+            }
+            let dev = MemoryDevice::new(buf);
+            let _ = scan(&dev);
+        }
+    }
+
+    #[test]
+    fn layout_seg_for_maps_interior_and_rejects_past_end() {
+        let lay = Layout {
+            segs: vec![
+                Segment {
+                    abs_start: 51200,
+                    len: 8192,
+                    rel_start: 0,
+                },
+                Segment {
+                    abs_start: 90000,
+                    len: 4096,
+                    rel_start: 8192,
+                },
+            ],
+            total: 12288,
+        };
+        assert_eq!(lay.seg_for(0).unwrap().abs_start, 51200);
+        assert_eq!(lay.seg_for(8191).unwrap().abs_start, 51200);
+        assert_eq!(lay.seg_for(8192).unwrap().abs_start, 90000);
+        assert_eq!(lay.seg_for(12287).unwrap().abs_start, 90000);
+        assert!(lay.seg_for(12288).is_none());
+        assert!(lay.seg_for(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn read_range_spans_segments() {
+        // Two segments; read across the boundary.
+        let mut img = vec![0u8; 200_000];
+        for i in 0..8192u64 {
+            img[51200 + i as usize] = (i % 251) as u8;
+        }
+        for i in 0..4096u64 {
+            img[90000 + i as usize] = ((i + 7) % 251) as u8;
+        }
+        let dev = MemoryDevice::new(img);
+        let lay = Layout {
+            segs: vec![
+                Segment {
+                    abs_start: 51200,
+                    len: 8192,
+                    rel_start: 0,
+                },
+                Segment {
+                    abs_start: 90000,
+                    len: 4096,
+                    rel_start: 8192,
+                },
+            ],
+            total: 12288,
+        };
+        let got = read_range(&dev, &lay, 8190, 4).unwrap();
+        assert_eq!(got, vec![(8190 % 251) as u8, (8191 % 251) as u8, 7u8, 8u8,]);
+        // Past the end → error.
+        assert!(read_range(&dev, &lay, 12287, 4).is_err());
+    }
+}

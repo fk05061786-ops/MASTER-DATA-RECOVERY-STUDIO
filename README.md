@@ -7,7 +7,8 @@ separate, non-existing file; recovered deleted files are never claimed verified.
 
 Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names,
 filesystem detection, exFAT boot sector + directory entries + FAT chain walk + directory scan
-+ content recovery), `cli` (list/detect/scan/recover).
++ content recovery, NTFS boot sector + MFT record parsing + directory scan), `cli`
+(list/detect/scan/recover).
 
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
