@@ -85,11 +85,18 @@
 - 216 engine + 25 ports + 6 engine E2E + 5 fuzz corpus + 12 CLI unit + 20 CLI binary tests (284 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
-- `cargo check --workspace --target x86_64-pc-windows-msvc` passes (compile-only; no Windows hardware execution)
+- `cargo check --workspace --target x86_64-pc-windows-msvc` passes locally
+  (compile-only under proot; no Windows hardware execution). `cargo build` for
+  the same target cannot link under proot (no MSVC SDK/link.exe; lld-link lacks
+  the Windows import libraries) — the CI windows job performs the real build
+- M4 Step 5 (CI): GitHub Actions workflow hardened to the four standing gates —
+  Linux job runs fmt check, clippy `-D warnings`, `cargo test --workspace` and a
+  windows-msvc compile check; Windows job runs tests and a full
+  `cargo build --workspace --target x86_64-pc-windows-msvc` on a real runner
 
 ## Added, not yet exercised
-- CI workflow `.github/workflows/ci.yml` (fmt/clippy/test on ubuntu + windows runners);
-  no git remote configured yet, so it has never run
+- CI workflow `.github/workflows/ci.yml` (four gates; see Verified) has never
+  run: no git remote configured yet
 - Real physical-device open via `scan --device` / `recover --device`
   (proot EACCES on `/sys` and `/proc`; `/dev` nodes not available in this environment)
 

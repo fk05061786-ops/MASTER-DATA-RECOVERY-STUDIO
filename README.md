@@ -36,5 +36,8 @@ filesystem detection, exFAT boot sector + directory entries + FAT chain walk + d
     cargo run -p mdrs-cli -- carve <image> <offset-from-list> <output-file>
     cargo run -p mdrs-cli -- carve --device <id-from-list> <offset-from-list> <output-file>
 
-CI: `.github/workflows/ci.yml` runs fmt, clippy `-D warnings`, and tests on
-Linux and Windows runners. Status details: `docs/STATUS.md`.
+CI: `.github/workflows/ci.yml` runs fmt, clippy `-D warnings`, and
+`cargo test --workspace` on Linux, plus a windows-msvc compile check there and
+a full test + `cargo build --workspace --target x86_64-pc-windows-msvc` on a
+Windows runner (the workflow has not run yet — no remote is configured).
+Status details: `docs/STATUS.md`.
