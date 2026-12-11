@@ -9,6 +9,8 @@ pub enum Confidence {
     Live,
     /// Entry was deleted; content is a contiguous-cluster guess, NOT verified.
     BestEffortGuess,
+    /// Carved signature hit; content is unverified by construction, NOT verified.
+    Carved,
 }
 
 #[derive(Debug, PartialEq, Eq)]

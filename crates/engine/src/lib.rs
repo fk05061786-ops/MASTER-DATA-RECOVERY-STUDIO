@@ -1,3 +1,4 @@
+pub mod carve;
 pub mod exfat;
 pub mod exfat_dir;
 pub mod exfat_recover;

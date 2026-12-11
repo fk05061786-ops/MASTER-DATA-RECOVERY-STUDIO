@@ -1,4 +1,4 @@
-# Status (milestone M4 in progress; FAT32 + exFAT + NTFS recovery incl. extension records)
+# Status (milestone M4 in progress; FAT32 + exFAT + NTFS recovery incl. extension records + carving)
 
 ## Verified (Linux ARM / Termux)
 - M1: FAT32 boot sector, directory entries, long file names (LFN), cluster chains, recursive scan
@@ -68,7 +68,13 @@
   walk cannot reach, deduped against MFT rows (MFT walk wins), with seq and
   parent validation (dangling/wrong-seq refs produce no row); rescued deleted
   files stay BestEffortGuess/unverified and recover via the identical path
-- 201 engine + 25 ports + 6 engine E2E + 12 CLI unit + 15 CLI binary tests (259 total),
+- M4 Step 4: deep scan / carving (spike-approved design) — whole-device streaming
+  signature scan (1 MiB chunks, 64 MiB hit cap, 10,000-hit cap) for PNG
+  (IHDR+IEND), JPEG (FFD8FF..FFD9) and PDF (%PDF-..%%EOF); truncated candidates
+  without a footer in cap are dropped; `carve` subcommand lists hits as
+  `CARVED (unverified signature hit)` and extracts by re-validated offset with
+  conflict/`create_new` rules; carved output is always NOT verified
+- 209 engine + 25 ports + 6 engine E2E + 12 CLI unit + 20 CLI binary tests (272 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
 - `cargo check --workspace --target x86_64-pc-windows-msvc` passes (compile-only; no Windows hardware execution)
@@ -87,7 +93,10 @@
   (LCNs ≥ 2^32 show truncated in scan output — NTFS recovery uses the MFT
   record directly, not `first_cluster`); deleted clusters may have been reused,
   so best-effort output can be wrong
-- File carving, deep scan
+- Carving limits: signatures v1 are PNG/JPEG/PDF only; whole-device scan includes
+  allocated areas, so live-file payloads and embedded JPEG thumbnails can produce
+  false-positive hits; fragmented files carve truncated — carved output is never
+  verified
 - Fragmented or overwritten deleted files (guess may be wrong)
 - exFAT upcase-table name hash (checksum_ok flag only; hash not verified)
 - UI (Tauri/React), licensing, installer, SBOM, legal review

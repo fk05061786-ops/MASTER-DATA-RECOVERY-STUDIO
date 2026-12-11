@@ -1,3 +1,4 @@
+use mdrs_engine::carve::{extract_carve, scan_carves};
 use mdrs_engine::exfat::{parse_boot_sector as parse_exfat_boot_sector, ExFatBootSector};
 use mdrs_engine::exfat_recover::{
     recover_deleted_contiguous_guess as exfat_recover_deleted, recover_live as exfat_recover_live,
@@ -111,6 +112,7 @@ fn print_scan(list: &[ScanResult]) -> ExitCode {
         let tag = match r.confidence {
             Confidence::Live => "LIVE",
             Confidence::BestEffortGuess => "DELETED (best-effort, unverified)",
+            Confidence::Carved => "CARVED (unverified signature hit)",
         };
         println!(
             "{:>10}  cluster {:>6}  {}  {}",
@@ -285,6 +287,9 @@ fn recover_entry(
         (Target::Ntfs(bs), Confidence::BestEffortGuess) => {
             ntfs_recover(dev, bs, path, true, &mut f)
         }
+        (_, Confidence::Carved) => {
+            Err("carved hits are recovered with 'carve <image> <offset> <out>'".to_string())
+        }
     };
     match res {
         Ok(n) if n == entry.size => {
@@ -303,6 +308,117 @@ fn recover_entry(
         }
         Ok(n) => Err(format!("size mismatch: wrote {n}, expected {}", entry.size)),
         Err(e) => Err(format!("recover failed: {e}")),
+    }
+}
+
+fn print_carves(dev: &dyn ReadOnlyDevice) -> ExitCode {
+    match scan_carves(dev) {
+        Ok(hits) => {
+            for h in &hits {
+                println!(
+                    "{:>10}  offset {:>10}  {}  CARVED (unverified signature hit)",
+                    h.size,
+                    h.offset,
+                    h.kind.as_str()
+                );
+            }
+            println!("{} carved hits", hits.len());
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&format!("carve failed: {e}")),
+    }
+}
+
+fn do_carve(image: &str) -> ExitCode {
+    let dev = match FileDevice::open(Path::new(image)) {
+        Ok(d) => d,
+        Err(e) => return fail(&format!("cannot open image: {e}")),
+    };
+    print_carves(&dev)
+}
+
+fn do_carve_device(id: &str) -> ExitCode {
+    let (dev, _sources) = match open_device_raw(id) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    print_carves(dev.as_ref())
+}
+
+fn carve_extract_entry(
+    dev: &dyn ReadOnlyDevice,
+    offset: u64,
+    out_dir: &Path,
+    out_name: &OsStr,
+    out_display: &str,
+) -> Result<(), String> {
+    let hits = scan_carves(dev).map_err(|e| format!("carve failed: {e}"))?;
+    let hit = hits
+        .iter()
+        .find(|h| h.offset == offset)
+        .ok_or_else(|| format!("no carved hit at offset {offset} (run carve to list hits)"))?;
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_dir.join(out_name))
+        .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
+    let n = extract_carve(dev, hit, &mut f).map_err(|e| format!("carve failed: {e}"))?;
+    println!("wrote {n} bytes to {out_display}");
+    println!(
+        "NOTE: carved file, signature-based recovery, NOT verified. Check the content yourself."
+    );
+    Ok(())
+}
+
+fn parse_carve_offset(s: &str) -> Result<u64, String> {
+    s.parse::<u64>().map_err(|_| format!("invalid offset: {s}"))
+}
+
+fn do_carve_extract(image: &str, offset_s: &str, out_path: &str) -> ExitCode {
+    let offset = match parse_carve_offset(offset_s) {
+        Ok(n) => n,
+        Err(e) => return fail(&e),
+    };
+    let src = match std::fs::canonicalize(image) {
+        Ok(p) => p,
+        Err(e) => return fail(&format!("cannot resolve image: {e}")),
+    };
+    let (out_dir, out_name) = match output_dest(out_path) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    if let Err(e) = ensure_no_conflict(std::slice::from_ref(&src), &out_dir, &out_name, "image") {
+        return fail(&e);
+    }
+    let dev = match FileDevice::open(Path::new(image)) {
+        Ok(d) => d,
+        Err(e) => return fail(&format!("cannot open image: {e}")),
+    };
+    match carve_extract_entry(&dev, offset, &out_dir, &out_name, out_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e),
+    }
+}
+
+fn do_carve_extract_device(id: &str, offset_s: &str, out_path: &str) -> ExitCode {
+    let offset = match parse_carve_offset(offset_s) {
+        Ok(n) => n,
+        Err(e) => return fail(&e),
+    };
+    let (dev, sources) = match open_device_raw(id) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    let (out_dir, out_name) = match output_dest(out_path) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    if let Err(e) = ensure_no_conflict(&sources, &out_dir, &out_name, "device") {
+        return fail(&e);
+    }
+    match carve_extract_entry(dev.as_ref(), offset, &out_dir, &out_name, out_path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e),
     }
 }
 
@@ -406,9 +522,13 @@ fn main() -> ExitCode {
         (Some("scan"), 4) if a[2] == "--device" => do_scan_device(&a[3]),
         (Some("recover"), 5) => do_recover(&a[2], &a[3], &a[4]),
         (Some("recover"), 6) if a[2] == "--device" => do_recover_device(&a[3], &a[4], &a[5]),
+        (Some("carve"), 3) => do_carve(&a[2]),
+        (Some("carve"), 4) if a[2] == "--device" => do_carve_device(&a[3]),
+        (Some("carve"), 5) => do_carve_extract(&a[2], &a[3], &a[4]),
+        (Some("carve"), 6) if a[2] == "--device" => do_carve_extract_device(&a[3], &a[4], &a[5]),
         _ => {
             eprintln!(
-                "usage:\n  mdrs-cli list\n  mdrs-cli detect <image>\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file>"
+                "usage:\n  mdrs-cli list\n  mdrs-cli detect <image>\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file>\n  mdrs-cli carve <image>\n  mdrs-cli carve <image> <offset-from-list> <output-file>\n  mdrs-cli carve --device <id-from-list>\n  mdrs-cli carve --device <id-from-list> <offset-from-list> <output-file>"
             );
             ExitCode::from(2)
         }
