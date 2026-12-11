@@ -338,6 +338,62 @@ fn ntfs_named_resident_attr(name: &str, content: &[u8]) -> Vec<u8> {
     a
 }
 
+fn ntfs_index_entry(record_index: u64, seq: u16, parent: u64, name: &str, size: u64) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let stream_len = 0x42 + units.len() * 2;
+    let entry_len = (16 + stream_len).next_multiple_of(8);
+    let mut e = vec![0u8; entry_len];
+    let record_ref = ((u64::from(seq)) << 48) | (record_index & 0xFFFF_FFFF_FFFF);
+    e[0..8].copy_from_slice(&record_ref.to_le_bytes());
+    e[8..10].copy_from_slice(&(entry_len as u16).to_le_bytes());
+    e[10..12].copy_from_slice(&(stream_len as u16).to_le_bytes());
+    let parent_ref = ((1u64) << 48) | (parent & 0xFFFF_FFFF_FFFF);
+    e[16..24].copy_from_slice(&parent_ref.to_le_bytes());
+    e[16 + 0x30..16 + 0x38].copy_from_slice(&size.to_le_bytes());
+    e[16 + 0x40] = units.len() as u8;
+    e[16 + 0x41] = 1;
+    for (i, u) in units.iter().enumerate() {
+        e[16 + 0x42 + i * 2..16 + 0x44 + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    e
+}
+
+fn ntfs_index_root_content(entries: &[u8]) -> Vec<u8> {
+    let mut end = vec![0u8; 16];
+    end[8..10].copy_from_slice(&16u16.to_le_bytes());
+    end[12..14].copy_from_slice(&0x0002u16.to_le_bytes());
+    let total = 0x20 + entries.len() + end.len();
+    let mut c = vec![0u8; total];
+    c[0..4].copy_from_slice(&0x30u32.to_le_bytes());
+    c[8..12].copy_from_slice(&4096u32.to_le_bytes());
+    c[12] = 1;
+    c[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
+    c[0x14..0x18].copy_from_slice(&((total - 0x10) as u32).to_le_bytes());
+    c[0x18..0x1C].copy_from_slice(&((total - 0x10) as u32).to_le_bytes());
+    c[0x20..0x20 + entries.len()].copy_from_slice(entries);
+    c[0x20 + entries.len()..].copy_from_slice(&end);
+    c
+}
+
+fn ntfs_named_typed_attr(typ: u32, name: &str, content: &[u8]) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let content_off = 0x18 + units.len() * 2;
+    let mut a = vec![0u8; content_off + content.len()];
+    a[0..4].copy_from_slice(&typ.to_le_bytes());
+    let len = a.len().next_multiple_of(8);
+    a.resize(len, 0);
+    a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    a[9] = units.len() as u8;
+    a[0x0A..0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+    a[0x10..0x14].copy_from_slice(&(content.len() as u32).to_le_bytes());
+    a[0x14..0x16].copy_from_slice(&(content_off as u16).to_le_bytes());
+    for (i, u) in units.iter().enumerate() {
+        a[0x18 + i * 2..0x1A + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    a[content_off..content_off + content.len()].copy_from_slice(content);
+    a
+}
+
 fn ntfs_attr_list_entry(typ: u32, record_index: u64, seq: u16) -> Vec<u8> {
     let mut e = vec![0u8; 0x1A];
     e[0..4].copy_from_slice(&typ.to_le_bytes());
@@ -405,14 +461,17 @@ fn ntfs_image_with_files() -> Vec<u8> {
     );
     ntfs_write_rec(&mut img, 7, &r7);
 
+    let mut idx_entries = ntfs_index_entry(9, 1, 8, "CHILD.TXT", 4);
+    idx_entries.extend_from_slice(&ntfs_index_entry(4, 1, 8, "ORPHAN.TXT", 5));
+    idx_entries.extend_from_slice(&ntfs_index_entry(3, 1, 8, "DELORPH.TXT", 7));
     let r8 = ntfs_build_record(
         0x03,
         1,
         0,
-        &[ntfs_resident_attr(
-            0x30,
-            &ntfs_file_name_content(5, 1, "DOCS", 1, 0),
-        )],
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(5, 1, "DOCS", 1, 0)),
+            ntfs_named_typed_attr(0x90, "$I30", &ntfs_index_root_content(&idx_entries)),
+        ],
     );
     ntfs_write_rec(&mut img, 8, &r8);
 
@@ -426,6 +485,30 @@ fn ntfs_image_with_files() -> Vec<u8> {
         ],
     );
     ntfs_write_rec(&mut img, 9, &r9);
+
+    // Record 4: ORPHAN.TXT live, parent 99 — reachable only via DOCS index.
+    let r4 = ntfs_build_record(
+        0x01,
+        1,
+        0,
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(99, 1, "ORPHAN.TXT", 1, 5)),
+            ntfs_resident_attr(0x80, b"orph!"),
+        ],
+    );
+    ntfs_write_rec(&mut img, 4, &r4);
+
+    // Record 3: DELORPH.TXT deleted, parent 99 — index-only, best-effort.
+    let r3 = ntfs_build_record(
+        0x00,
+        1,
+        0,
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(99, 1, "DELORPH.TXT", 1, 7)),
+            ntfs_resident_attr(0x80, b"delorph"),
+        ],
+    );
+    ntfs_write_rec(&mut img, 3, &r3);
 
     // Records 11+12: EXT.TXT live, $DATA in extension record 12 at LCN 202.
     let mut entries = ntfs_attr_list_entry(0x30, 11, 1);
@@ -724,6 +807,61 @@ fn recover_ntfs_unknown_stream_refused() {
     let stderr = String::from_utf8_lossy(&o.stderr);
     assert!(stderr.contains("path not found"), "{stderr}");
     assert!(!out.exists(), "must not create output for unknown stream");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn recover_ntfs_index_orphan_file_writes_bytes() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-orphan-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-orphan-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let o = Command::new(bin())
+        .args([
+            "recover",
+            img.to_str().unwrap(),
+            "/DOCS/ORPHAN.TXT",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cli");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("wrote 5 bytes"), "{stdout}");
+    assert!(!stdout.contains("NOT verified"), "{stdout}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"orph!");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn recover_ntfs_index_deleted_orphan_marks_unverified() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-delorph-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-delorph-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let o = Command::new(bin())
+        .args([
+            "recover",
+            img.to_str().unwrap(),
+            "/DOCS/DELORPH.TXT",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cli");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("wrote 7 bytes"), "{stdout}");
+    assert!(stdout.contains("NOT verified"), "{stdout}");
+    assert!(stdout.contains("NTFS"), "{stdout}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"delorph");
 
     std::fs::remove_file(&img).ok();
     std::fs::remove_file(&out).ok();

@@ -6,8 +6,8 @@
 
 use super::ntfs::{parse_boot_sector, NtfsBootSector, NtfsError};
 use super::ntfs_mft::{
-    parse_attr_list_entries, parse_record, NtfsAttrListEntry, NtfsData, NtfsFileName, NtfsRecord,
-    NtfsRun,
+    parse_attr_list_entries, parse_index_block, parse_record, NtfsAttrListEntry, NtfsData,
+    NtfsFileName, NtfsIndexEntry, NtfsRecord, NtfsRun,
 };
 use super::scan_types::{Confidence, ScanResult, MAX_DEPTH, MAX_ENTRIES};
 use mdrs_ports::ReadOnlyDevice;
@@ -15,6 +15,8 @@ use std::collections::HashSet;
 
 /// Hard cap on materialized non-resident attribute-list bytes.
 const MAX_ATTR_LIST_BYTES: u64 = 1 << 20;
+/// Hard cap on materialized $INDEX_ALLOCATION bytes per directory.
+const MAX_INDEX_ALLOC_BYTES: u64 = 16 << 20;
 const ATTR_FILE_NAME_TY: u32 = 0x30;
 const ATTR_DATA_TY: u32 = 0x80;
 
@@ -260,6 +262,38 @@ pub fn load_records(
         }
     }
 
+    // Materialize $INDEX_ALLOCATION blocks (best-effort per directory:
+    // corrupt blocks are skipped, failures leave root entries only).
+    let mut idx_materialized: Vec<(usize, Vec<NtfsIndexEntry>)> = Vec::new();
+    for (idx, rec_opt) in table.iter().enumerate() {
+        let Some(rec) = rec_opt.as_ref() else {
+            continue;
+        };
+        let Some(alloc) = &rec.index_alloc_data else {
+            continue;
+        };
+        let block_size = if rec.index_block_size >= 512 {
+            rec.index_block_size as usize
+        } else {
+            4096
+        };
+        if let Ok(bytes) = read_runs_bytes(dev, bs, alloc, MAX_INDEX_ALLOC_BYTES) {
+            let mut entries: Vec<NtfsIndexEntry> = Vec::new();
+            for chunk in bytes.chunks(block_size) {
+                if entries.len() >= 4096 {
+                    break;
+                }
+                entries.extend(parse_index_block(chunk, bs.bytes_per_sector));
+            }
+            idx_materialized.push((idx, entries));
+        }
+    }
+    for (idx, entries) in idx_materialized {
+        if let Some(Some(rec)) = table.get_mut(idx) {
+            rec.index_entries.extend(entries);
+        }
+    }
+
     Ok(table)
 }
 
@@ -269,7 +303,16 @@ fn read_attr_list_bytes(
     bs: &NtfsBootSector,
     data: &NtfsData,
 ) -> Result<Vec<u8>, NtfsError> {
-    if data.real_size > MAX_ATTR_LIST_BYTES {
+    read_runs_bytes(dev, bs, data, MAX_ATTR_LIST_BYTES)
+}
+
+fn read_runs_bytes(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    data: &NtfsData,
+    max_bytes: u64,
+) -> Result<Vec<u8>, NtfsError> {
+    if data.real_size > max_bytes {
         return Err(NtfsError::Invalid("attribute list too large"));
     }
     let cs = u64::from(bs.cluster_size);
@@ -540,6 +583,101 @@ fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
                     },
                     idx,
                 ));
+            }
+        }
+    }
+
+    // Orphan rescue: $I30 entries whose target the MFT walk did not emit
+    // (broken parent chain, deleted index entry). MFT-walk rows win on
+    // duplicate paths; dangling/wrong-seq references produce no row.
+    let mut emitted: HashSet<String> = out.iter().map(|(r, _)| r.path.clone()).collect();
+    'outer: for (didx, rec_opt) in table.iter().enumerate() {
+        let Some(rec) = rec_opt.as_ref() else {
+            continue;
+        };
+        if !rec.is_dir || rec.index_entries.is_empty() {
+            continue;
+        }
+        let Some(dir_names) = resolved_file_names(table, didx) else {
+            continue;
+        };
+        let Some(best) = dir_names.iter().min_by_key(|n| rank(n)) else {
+            continue;
+        };
+        let Some(dir_path) = build_path(best, table) else {
+            continue;
+        };
+        let prefix: String = if didx == 5 { String::new() } else { dir_path };
+        for entry in &rec.index_entries {
+            if out.len() >= MAX_ENTRIES {
+                break 'outer;
+            }
+            if entry.parent_index != didx as u64 {
+                continue;
+            }
+            let candidate = format!("{}/{}", prefix, entry.name);
+            if emitted.contains(&candidate) {
+                continue;
+            }
+            let Some(tidx) = usize::try_from(entry.record_index).ok() else {
+                continue;
+            };
+            let Some(target) = table.get(tidx).and_then(Option::as_ref) else {
+                continue;
+            };
+            if entry.seq != 0 && target.seq != entry.seq {
+                continue;
+            }
+            if target.base_index != 0 {
+                continue;
+            }
+            let data = resolved_data(table, tidx);
+            let confidence = if target.in_use {
+                Confidence::Live
+            } else {
+                Confidence::BestEffortGuess
+            };
+            let size = data.map(|d| d.real_size).unwrap_or(entry.size);
+            let first_cluster = data
+                .and_then(|d| d.runs.iter().find_map(|r| r.lcn))
+                .and_then(|l| u32::try_from(l).ok())
+                .unwrap_or(0);
+            out.push((
+                ScanResult {
+                    path: candidate.clone(),
+                    size,
+                    first_cluster,
+                    is_deleted: !target.in_use,
+                    confidence,
+                },
+                tidx,
+            ));
+            emitted.insert(candidate.clone());
+            for stream in resolved_named_streams(table, tidx) {
+                if out.len() >= MAX_ENTRIES {
+                    break 'outer;
+                }
+                let spath = format!("{}:{}", candidate, stream.name);
+                if emitted.contains(&spath) {
+                    continue;
+                }
+                let sfc = stream
+                    .runs
+                    .iter()
+                    .find_map(|r| r.lcn)
+                    .and_then(|l| u32::try_from(l).ok())
+                    .unwrap_or(0);
+                out.push((
+                    ScanResult {
+                        path: spath.clone(),
+                        size: stream.real_size,
+                        first_cluster: sfc,
+                        is_deleted: !target.in_use,
+                        confidence,
+                    },
+                    tidx,
+                ));
+                emitted.insert(spath);
             }
         }
     }
@@ -1277,6 +1415,237 @@ mod tests {
         let (_, stream) = locate_stream_path(&table, "/X.TXT:a_b").expect("sanitized locates");
         assert_eq!(stream, "a_b");
         assert!(locate_stream_path(&table, "/X.TXT:a:b").is_none());
+    }
+
+    fn idx_entry(record_index: u64, seq: u16, parent: u64, name: &str, size: u64) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let stream_len = 0x42 + units.len() * 2;
+        let entry_len = (16 + stream_len).next_multiple_of(8);
+        let mut e = vec![0u8; entry_len];
+        let record_ref = ((u64::from(seq)) << 48) | (record_index & 0xFFFF_FFFF_FFFF);
+        e[0..8].copy_from_slice(&record_ref.to_le_bytes());
+        e[8..10].copy_from_slice(&(entry_len as u16).to_le_bytes());
+        e[10..12].copy_from_slice(&(stream_len as u16).to_le_bytes());
+        e[12..14].copy_from_slice(&0u16.to_le_bytes());
+        let parent_ref = ((1u64) << 48) | (parent & 0xFFFF_FFFF_FFFF);
+        e[16..24].copy_from_slice(&parent_ref.to_le_bytes());
+        e[16 + 0x30..16 + 0x38].copy_from_slice(&size.to_le_bytes());
+        e[16 + 0x40] = units.len() as u8;
+        e[16 + 0x41] = 1;
+        for (i, u) in units.iter().enumerate() {
+            e[16 + 0x42 + i * 2..16 + 0x44 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        e
+    }
+
+    fn idx_root_content(entries: &[u8], block_size: u32) -> Vec<u8> {
+        let mut end = vec![0u8; 16];
+        end[8..10].copy_from_slice(&16u16.to_le_bytes());
+        end[12..14].copy_from_slice(&0x0002u16.to_le_bytes());
+        let total = 0x20 + entries.len() + end.len();
+        let mut c = vec![0u8; total];
+        c[0..4].copy_from_slice(&0x30u32.to_le_bytes());
+        c[8..12].copy_from_slice(&block_size.to_le_bytes());
+        c[12] = 1;
+        c[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
+        c[0x14..0x18].copy_from_slice(&((total - 0x10) as u32).to_le_bytes());
+        c[0x18..0x1C].copy_from_slice(&((total - 0x10) as u32).to_le_bytes());
+        c[0x20..0x20 + entries.len()].copy_from_slice(entries);
+        c[0x20 + entries.len()..].copy_from_slice(&end);
+        c
+    }
+
+    fn named_typed_attr(typ: u32, name: &str, content: &[u8]) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let content_off = 0x18 + units.len() * 2;
+        let mut a = vec![0u8; content_off + content.len()];
+        a[0..4].copy_from_slice(&typ.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[9] = units.len() as u8;
+        a[0x0A..0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+        a[0x10..0x14].copy_from_slice(&(content.len() as u32).to_le_bytes());
+        a[0x14..0x16].copy_from_slice(&(content_off as u16).to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            a[0x18 + i * 2..0x1A + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        a[content_off..content_off + content.len()].copy_from_slice(content);
+        a
+    }
+
+    fn named_typed_nonres_attr(typ: u32, name: &str, real_size: u64, runs: &[u8]) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let runs_off = 0x40 + units.len() * 2;
+        let mut a = vec![0u8; runs_off + runs.len()];
+        a[0..4].copy_from_slice(&typ.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[8] = 1;
+        a[9] = units.len() as u8;
+        a[0x0A..0x0C].copy_from_slice(&0x40u16.to_le_bytes());
+        a[0x20..0x22].copy_from_slice(&(runs_off as u16).to_le_bytes());
+        a[0x30..0x38].copy_from_slice(&real_size.to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            a[0x40 + i * 2..0x42 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        a[runs_off..runs_off + runs.len()].copy_from_slice(runs);
+        a
+    }
+
+    /// DOCS (record 8) gains an $I30 root naming CHILD (dedupe), ORPHAN
+    /// (record 11, broken parent), DELORPH (record 12, deleted), a dangling
+    /// ref (record 15, empty) and a wrong-seq ref (record 9 seq 99).
+    fn orphan_image() -> Vec<u8> {
+        let mut img = fixture_image();
+        let orphan = build_record(
+            0x01,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(99, 1, "ORPHAN.TXT", 1, 5)),
+                resident_attr(0x80, b"orph!"),
+            ],
+        );
+        write_rec(&mut img, 11, &orphan);
+        let delorph = build_record(
+            0x00,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(99, 1, "DELORPH.TXT", 1, 7)),
+                resident_attr(0x80, b"delorph"),
+            ],
+        );
+        write_rec(&mut img, 12, &delorph);
+        let mut entries = idx_entry(9, 1, 8, "CHILD.TXT", 4);
+        entries.extend_from_slice(&idx_entry(11, 1, 8, "ORPHAN.TXT", 5));
+        entries.extend_from_slice(&idx_entry(12, 1, 8, "DELORPH.TXT", 7));
+        entries.extend_from_slice(&idx_entry(15, 1, 8, "DANGLING.TXT", 3));
+        entries.extend_from_slice(&idx_entry(9, 99, 8, "WRONGSEQ.TXT", 4));
+        let docs = build_record(
+            0x03,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "DOCS", 1, 0)),
+                named_typed_attr(0x90, "$I30", &idx_root_content(&entries, 4096)),
+            ],
+        );
+        write_rec(&mut img, 8, &docs);
+        img
+    }
+
+    #[test]
+    fn scan_rescues_index_orphans_with_dedupe() {
+        let rows = scan(&MemoryDevice::new(orphan_image())).unwrap();
+        let child_count = rows.iter().filter(|r| r.path == "/DOCS/CHILD.TXT").count();
+        assert_eq!(child_count, 1, "{rows:?}");
+        let orphan = rows
+            .iter()
+            .find(|r| r.path == "/DOCS/ORPHAN.TXT")
+            .expect("orphan row");
+        assert_eq!(orphan.size, 5);
+        assert_eq!(orphan.confidence, Confidence::Live);
+        let del = rows
+            .iter()
+            .find(|r| r.path == "/DOCS/DELORPH.TXT")
+            .expect("deleted orphan row");
+        assert_eq!(del.confidence, Confidence::BestEffortGuess);
+        assert!(del.is_deleted);
+        assert!(
+            !rows.iter().any(|r| r.path.contains("DANGLING")),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.path.contains("WRONGSEQ")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn recover_index_orphans() {
+        let img = orphan_image();
+        let (n, out, _in_use) = recover_resolved_path(&img, "/DOCS/ORPHAN.TXT");
+        assert_eq!((n, out.as_slice()), (5, b"orph!".as_slice()));
+        let (n, out, in_use) = recover_resolved_path(&img, "/DOCS/DELORPH.TXT");
+        assert_eq!(
+            (n, out.as_slice(), in_use),
+            (7, b"delorph".as_slice(), false)
+        );
+    }
+
+    #[test]
+    fn corrupt_index_root_is_skipped_not_fatal() {
+        let mut img = fixture_image();
+        let garbage: Vec<u8> = (0..200u32).map(|i| (i * 37) as u8).collect();
+        let docs = build_record(
+            0x03,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "DOCS", 1, 0)),
+                named_typed_attr(0x90, "$I30", &garbage),
+            ],
+        );
+        write_rec(&mut img, 8, &docs);
+        let rows = scan(&MemoryDevice::new(img)).unwrap();
+        assert!(rows.iter().any(|r| r.path == "/DOCS/CHILD.TXT"), "{rows:?}");
+        assert!(rows.iter().any(|r| r.path == "/LIVE.TXT"), "{rows:?}");
+    }
+
+    #[test]
+    fn index_allocation_block_rescues_orphan() {
+        let mut img = fixture_image();
+        let orphan = build_record(
+            0x01,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(99, 1, "ORPHAN.TXT", 1, 5)),
+                resident_attr(0x80, b"orph!"),
+            ],
+        );
+        write_rec(&mut img, 11, &orphan);
+        // One 512-byte INDX block at LCN 213 naming the orphan under DOCS.
+        let entries = idx_entry(11, 1, 8, "ORPHAN.TXT", 5);
+        let mut block = vec![0u8; 512];
+        block[0..4].copy_from_slice(b"INDX");
+        block[0x04..0x06].copy_from_slice(&0x28u16.to_le_bytes());
+        block[0x06..0x08].copy_from_slice(&2u16.to_le_bytes());
+        let index_len = 0x10 + (0x2C - 0x18) + entries.len() + 16;
+        block[0x18..0x1C].copy_from_slice(&0x14u32.to_le_bytes());
+        block[0x1C..0x20].copy_from_slice(&(index_len as u32).to_le_bytes());
+        block[0x20..0x24].copy_from_slice(&(index_len as u32).to_le_bytes());
+        block[0x2C..0x2C + entries.len()].copy_from_slice(&entries);
+        block[0x2C + entries.len()..0x2C + entries.len() + 16]
+            .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 2, 0, 0, 0]);
+        block[0x28..0x2A].copy_from_slice(&1u16.to_le_bytes());
+        let saved = [block[510], block[511]];
+        block[0x2A..0x2C].copy_from_slice(&saved);
+        block[510..512].copy_from_slice(&1u16.to_le_bytes());
+        img[213 * 512..214 * 512].copy_from_slice(&block);
+
+        let docs = build_record(
+            0x03,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "DOCS", 1, 0)),
+                named_typed_attr(0x90, "$I30", &idx_root_content(&[], 512)),
+                named_typed_nonres_attr(0xA0, "$I30", 512, &[0x21, 0x01, 0xD5, 0x00]),
+            ],
+        );
+        write_rec(&mut img, 8, &docs);
+
+        let rows = scan(&MemoryDevice::new(img.clone())).unwrap();
+        assert!(
+            rows.iter().any(|r| r.path == "/DOCS/ORPHAN.TXT"),
+            "{rows:?}"
+        );
+        let (n, out, _) = recover_resolved_path(&img, "/DOCS/ORPHAN.TXT");
+        assert_eq!((n, out.as_slice()), (5, b"orph!".as_slice()));
     }
 
     #[test]

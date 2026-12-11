@@ -62,7 +62,13 @@
   base and extension-resolved records; `recover` extracts the named stream via
   `locate_stream_path` (unknown stream refused, never falls back to unnamed);
   deleted named streams stay BestEffortGuess/unverified
-- 194 engine + 25 ports + 6 engine E2E + 12 CLI unit + 13 CLI binary tests (250 total),
+- M4 Step 3: NTFS $I30 index orphan recovery — $INDEX_ROOT/$INDEX_ALLOCATION
+  parsing (INDX fixups, entry/block caps, corrupt blocks skipped not fatal);
+  scan rescues index-only and deleted-in-index entries the MFT parent-chain
+  walk cannot reach, deduped against MFT rows (MFT walk wins), with seq and
+  parent validation (dangling/wrong-seq refs produce no row); rescued deleted
+  files stay BestEffortGuess/unverified and recover via the identical path
+- 201 engine + 25 ports + 6 engine E2E + 12 CLI unit + 15 CLI binary tests (259 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
 - `cargo check --workspace --target x86_64-pc-windows-msvc` passes (compile-only; no Windows hardware execution)
@@ -76,8 +82,7 @@
 ## NOT verified / not done
 - Anything on Windows hardware or physical devices (no Windows build executed locally,
   no physical device access); cross-target check attempted separately if toolchain allows
-- NTFS: no index
-  ($I30) directory recovery; compressed/encrypted $DATA is not decoded (skipped
+- NTFS: compressed/encrypted $DATA is not decoded (skipped
   at parse; recovery reports unsupported); `ScanResult.first_cluster` is u32
   (LCNs ≥ 2^32 show truncated in scan output — NTFS recovery uses the MFT
   record directly, not `first_cluster`); deleted clusters may have been reused,

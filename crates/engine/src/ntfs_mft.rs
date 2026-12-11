@@ -9,6 +9,10 @@ use super::ntfs::{le16, le32, le64, NtfsError};
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
+const ATTR_INDEX_ROOT: u32 = 0x90;
+const ATTR_INDEX_ALLOCATION: u32 = 0xA0;
+/// Hard cap on index entries retained per record.
+const MAX_INDEX_ENTRIES: usize = 4096;
 /// Hard cap on attributes per record to bound corrupt-record work.
 const MAX_ATTRIBUTES: usize = 64;
 /// Hard cap on data runs to bound corrupt-record work.
@@ -75,6 +79,27 @@ pub struct NtfsRecord {
     pub attr_list: Vec<NtfsAttrListEntry>,
     /// Non-resident `$ATTRIBUTE_LIST` runs/size, materialized at scan time.
     pub attr_list_data: Option<NtfsData>,
+    /// `$I30` directory index entries (root-resident parsed here; allocation
+    /// blocks are appended by the scanner).
+    pub index_entries: Vec<NtfsIndexEntry>,
+    /// Index block size from `$INDEX_ROOT` (0 = unknown).
+    pub index_block_size: u32,
+    /// Non-resident `$INDEX_ALLOCATION` runs/size, materialized at scan time.
+    pub index_alloc_data: Option<NtfsData>,
+}
+
+/// One `$I30` index entry backed by a `$FILE_NAME` body.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NtfsIndexEntry {
+    pub parent_index: u64,
+    pub parent_seq: u16,
+    pub name: String,
+    pub namespace: u8,
+    pub size: u64,
+    pub record_index: u64,
+    pub seq: u16,
+    pub flags: u16,
+    pub subnode_vcn: Option<i64>,
 }
 
 /// Read little-endian unsigned integer from `buf` at `pos`, up to 8 bytes.
@@ -149,6 +174,9 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
     let mut named_data: Vec<NtfsData> = Vec::new();
     let mut attr_list: Vec<NtfsAttrListEntry> = Vec::new();
     let mut attr_list_data: Option<NtfsData> = None;
+    let mut index_entries: Vec<NtfsIndexEntry> = Vec::new();
+    let mut index_block_size: u32 = 0;
+    let mut index_alloc_data: Option<NtfsData> = None;
     let mut n = 0usize;
     while pos + 4 <= end {
         if n >= MAX_ATTRIBUTES {
@@ -211,6 +239,51 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                 });
             }
             // Other non-residency markers: skip.
+        } else if typ == ATTR_INDEX_ROOT || typ == ATTR_INDEX_ALLOCATION {
+            // Index data is auxiliary: corrupt index bytes skip this
+            // attribute only, never the record.
+            let attr_name = if name_len == 0 {
+                None
+            } else {
+                parse_stream_name(&b, pos, attr_len, name_len)
+            };
+            if attr_name.as_deref() == Some("$I30") && attr_flags & ATTR_FLAG_UNSUPPORTED_MASK == 0
+            {
+                if typ == ATTR_INDEX_ROOT && non_res == 0 && attr_len >= 0x18 {
+                    let content_off = usize::from(le16(&b, pos + 0x14));
+                    let content_len = le32(&b, pos + 0x10) as usize;
+                    if content_off >= 0x18
+                        && content_off
+                            .checked_add(content_len)
+                            .is_some_and(|c| c <= attr_len)
+                    {
+                        let content = &b[pos + content_off..pos + content_off + content_len];
+                        let (entries, bs) = parse_index_root(content);
+                        if index_entries.is_empty() {
+                            index_entries = entries;
+                        }
+                        if index_block_size == 0 {
+                            index_block_size = bs;
+                        }
+                    }
+                } else if typ == ATTR_INDEX_ALLOCATION
+                    && non_res == 1
+                    && attr_len >= 0x40
+                    && index_alloc_data.is_none()
+                {
+                    let runs_off = usize::from(le16(&b, pos + 0x20));
+                    if (0x40..=attr_len).contains(&runs_off) {
+                        if let Ok(runs) = parse_runs(&b[pos + runs_off..pos + attr_len]) {
+                            index_alloc_data = Some(NtfsData {
+                                name: String::new(),
+                                real_size: le64(&b, pos + 0x30),
+                                runs,
+                                resident: None,
+                            });
+                        }
+                    }
+                }
+            }
         } else if typ == ATTR_FILE_NAME && non_res == 0 {
             // Resident $FILE_NAME: header 0x18 bytes with content at +0x14/+0x10.
             if attr_len < 0x18 {
@@ -299,7 +372,119 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
         named_data,
         attr_list,
         attr_list_data,
+        index_entries,
+        index_block_size,
+        index_alloc_data,
     })
+}
+
+/// Walk index entries whose INDEX_HEADER starts at `hdr` in `buf`.
+fn parse_index_entries(buf: &[u8], hdr: usize) -> Vec<NtfsIndexEntry> {
+    let mut out = Vec::new();
+    if hdr + 16 > buf.len() {
+        return out;
+    }
+    let off = le32(buf, hdr) as usize;
+    let len = le32(buf, hdr + 4) as usize;
+    if len < 16 {
+        return out;
+    }
+    let Some(start) = hdr.checked_add(off) else {
+        return out;
+    };
+    let end = hdr.checked_add(len).map(|e| e.min(buf.len()));
+    let Some(end) = end else { return out };
+    if start >= end {
+        return out;
+    }
+    let mut pos = start;
+    while pos + 16 <= end && out.len() < MAX_INDEX_ENTRIES {
+        let entry_len = usize::from(le16(buf, pos + 8));
+        if entry_len < 16 || pos.checked_add(entry_len).is_none_or(|e| e > end) {
+            break;
+        }
+        let flags = le16(buf, pos + 12);
+        let stream_len = usize::from(le16(buf, pos + 10));
+        if stream_len >= 0x42 && 16 + stream_len <= entry_len {
+            let fo = pos + 16;
+            let name_len = usize::from(buf[fo + 0x40]);
+            if 0x42 + name_len * 2 <= stream_len {
+                let units: Vec<u16> = (0..name_len)
+                    .map(|i| u16::from_le_bytes([buf[fo + 0x42 + i * 2], buf[fo + 0x43 + i * 2]]))
+                    .take_while(|&u| u != 0)
+                    .collect();
+                let name: String = char::decode_utf16(units.iter().copied())
+                    .map(|r| clean_char(r.unwrap_or('\u{FFFD}')))
+                    .collect();
+                if !name.is_empty() {
+                    let record_ref = le64(buf, pos);
+                    let subnode_vcn = if flags & 0x0001 != 0 && entry_len >= 24 {
+                        Some(le64(buf, pos + entry_len - 8) as i64)
+                    } else {
+                        None
+                    };
+                    out.push(NtfsIndexEntry {
+                        parent_index: le64(buf, fo) & 0x0000_FFFF_FFFF_FFFF,
+                        parent_seq: (le64(buf, fo) >> 48) as u16,
+                        name,
+                        namespace: buf[fo + 0x41],
+                        size: le64(buf, fo + 0x30),
+                        record_index: record_ref & 0x0000_FFFF_FFFF_FFFF,
+                        seq: (record_ref >> 48) as u16,
+                        flags,
+                        subnode_vcn,
+                    });
+                }
+            }
+        }
+        pos += entry_len;
+        if flags & 0x0002 != 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// Parse `$INDEX_ROOT` content: (entries, index block size).
+fn parse_index_root(content: &[u8]) -> (Vec<NtfsIndexEntry>, u32) {
+    if content.len() < 0x20 {
+        return (Vec::new(), 0);
+    }
+    let block_size = le32(content, 8);
+    if le32(content, 0) != ATTR_FILE_NAME {
+        return (Vec::new(), block_size);
+    }
+    (parse_index_entries(content, 0x10), block_size)
+}
+
+/// Parse one INDX block (fixups applied); corrupt blocks yield no entries.
+pub fn parse_index_block(buf: &[u8], sector_size: u16) -> Vec<NtfsIndexEntry> {
+    let ss = usize::from(sector_size);
+    if ss < 2 || buf.len() < 0x18 + 16 || &buf[0..4] != b"INDX" {
+        return Vec::new();
+    }
+    let usa_off = usize::from(le16(buf, 0x04));
+    let usa_count = usize::from(le16(buf, 0x06));
+    if usa_count < buf.len() / ss + 1 || usa_off < 0x18 {
+        return Vec::new();
+    }
+    let usa_end = usa_off + usa_count * 2;
+    if usa_end > buf.len() {
+        return Vec::new();
+    }
+    let usn = le16(buf, usa_off);
+    let mut b = buf.to_vec();
+    for i in 1..usa_count {
+        let Some(target) = i.checked_mul(ss) else {
+            return Vec::new();
+        };
+        if target > b.len() || le16(&b, target - 2) != usn {
+            return Vec::new();
+        }
+        let fix = le16(buf, usa_off + i * 2);
+        b[target - 2..target].copy_from_slice(&fix.to_le_bytes());
+    }
+    parse_index_entries(&b, 0x18)
 }
 
 /// Parse a $DATA stream name (UTF-16 at name_off, +0x0A). `:` is mapped to
@@ -826,6 +1011,145 @@ mod tests {
         let rec = parse(&body).unwrap();
         assert_eq!(rec.named_data.len(), 1);
         assert_eq!(rec.named_data[0].resident, Some(b"one!".to_vec()));
+    }
+
+    fn index_entry(
+        record_index: u64,
+        seq: u16,
+        parent_index: u64,
+        parent_seq: u16,
+        name: &str,
+        size: u64,
+        flags: u16,
+    ) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let stream_len = 0x42 + units.len() * 2;
+        let raw_len = 16 + stream_len + if flags & 0x0001 != 0 { 8 } else { 0 };
+        let entry_len = raw_len.next_multiple_of(8);
+        let mut e = vec![0u8; entry_len];
+        let record_ref = ((u64::from(seq)) << 48) | (record_index & 0xFFFF_FFFF_FFFF);
+        e[0..8].copy_from_slice(&record_ref.to_le_bytes());
+        e[8..10].copy_from_slice(&(entry_len as u16).to_le_bytes());
+        e[10..12].copy_from_slice(&(stream_len as u16).to_le_bytes());
+        e[12..14].copy_from_slice(&flags.to_le_bytes());
+        let parent_ref = ((u64::from(parent_seq)) << 48) | (parent_index & 0xFFFF_FFFF_FFFF);
+        e[16..24].copy_from_slice(&parent_ref.to_le_bytes());
+        e[16 + 0x30..16 + 0x38].copy_from_slice(&size.to_le_bytes());
+        e[16 + 0x40] = units.len() as u8;
+        e[16 + 0x41] = 1;
+        for (i, u) in units.iter().enumerate() {
+            e[16 + 0x42 + i * 2..16 + 0x44 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        if flags & 0x0001 != 0 {
+            e[entry_len - 8..entry_len].copy_from_slice(&64i64.to_le_bytes());
+        }
+        e
+    }
+
+    fn index_root_content(entries: &[u8], block_size: u32) -> Vec<u8> {
+        let mut end = vec![0u8; 16];
+        end[8..10].copy_from_slice(&16u16.to_le_bytes());
+        end[12..14].copy_from_slice(&0x0002u16.to_le_bytes());
+        let total = 0x10 + 0x10 + entries.len() + end.len();
+        let mut c = vec![0u8; total];
+        c[0..4].copy_from_slice(&0x30u32.to_le_bytes());
+        c[8..12].copy_from_slice(&block_size.to_le_bytes());
+        c[12] = 1;
+        c[0x10..0x14].copy_from_slice(&0x10u32.to_le_bytes());
+        c[0x14..0x18].copy_from_slice(&((total - 0x10) as u32).to_le_bytes());
+        c[0x18..0x1C].copy_from_slice(&((total - 0x10) as u32).to_le_bytes());
+        c[0x20..0x20 + entries.len()].copy_from_slice(entries);
+        c[0x20 + entries.len()..].copy_from_slice(&end);
+        c
+    }
+
+    fn named_attr(typ: u32, name: &str, content: &[u8]) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let content_off = 0x18 + units.len() * 2;
+        let mut a = vec![0u8; content_off + content.len()];
+        a[0..4].copy_from_slice(&typ.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[9] = units.len() as u8;
+        a[0x0A..0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+        a[0x10..0x14].copy_from_slice(&(content.len() as u32).to_le_bytes());
+        a[0x14..0x16].copy_from_slice(&(content_off as u16).to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            a[0x18 + i * 2..0x1A + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        a[content_off..content_off + content.len()].copy_from_slice(content);
+        a
+    }
+
+    #[test]
+    fn parses_index_root_entries() {
+        let mut entries = index_entry(9, 1, 8, 1, "CHILD.TXT", 4, 0);
+        entries.extend_from_slice(&index_entry(11, 1, 8, 1, "ORPHAN.TXT", 5, 0x0001));
+        let content = index_root_content(&entries, 4096);
+        let body = build_record(0x03, 1, 0, &[named_attr(ATTR_INDEX_ROOT, "$I30", &content)]);
+        let rec = parse(&body).unwrap();
+        assert_eq!(rec.index_block_size, 4096);
+        assert_eq!(rec.index_entries.len(), 2);
+        let e = &rec.index_entries[0];
+        assert_eq!(e.name, "CHILD.TXT");
+        assert_eq!(e.record_index, 9);
+        assert_eq!(e.parent_index, 8);
+        assert_eq!(e.size, 4);
+        assert_eq!(e.subnode_vcn, None);
+        let e = &rec.index_entries[1];
+        assert_eq!(e.name, "ORPHAN.TXT");
+        assert_eq!(e.record_index, 11);
+        assert_eq!(e.subnode_vcn, Some(64));
+    }
+
+    #[test]
+    fn parses_indx_block_and_rejects_bad_magic() {
+        let entries = index_entry(11, 1, 8, 1, "ORPHAN.TXT", 5, 0);
+        let mut block = vec![0u8; 512];
+        block[0..4].copy_from_slice(b"INDX");
+        block[0x04..0x06].copy_from_slice(&0x28u16.to_le_bytes());
+        block[0x06..0x08].copy_from_slice(&2u16.to_le_bytes());
+        // Index header at 0x18; entries at 0x2C (after the 2-slot USA at 0x28).
+        let index_len = 0x10 + (0x2C - 0x18) + entries.len() + 16;
+        block[0x18..0x1C].copy_from_slice(&0x14u32.to_le_bytes());
+        block[0x1C..0x20].copy_from_slice(&(index_len as u32).to_le_bytes());
+        block[0x20..0x24].copy_from_slice(&(index_len as u32).to_le_bytes());
+        block[0x2C..0x2C + entries.len()].copy_from_slice(&entries);
+        block[0x2C + entries.len()..0x2C + entries.len() + 16]
+            .copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0, 2, 0, 0, 0]);
+        // USA: slot0 = USN, slot1 = saved last two bytes; stamp USN at 510.
+        block[0x28..0x2A].copy_from_slice(&1u16.to_le_bytes());
+        let saved = [block[510], block[511]];
+        block[0x2A..0x2C].copy_from_slice(&saved);
+        block[510..512].copy_from_slice(&1u16.to_le_bytes());
+        let got = parse_index_block(&block, 512);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "ORPHAN.TXT");
+        assert_eq!(got[0].record_index, 11);
+        block[0..4].copy_from_slice(b"XXXX");
+        assert!(parse_index_block(&block, 512).is_empty());
+    }
+
+    #[test]
+    fn garbage_index_never_panics() {
+        let mut state: u32 = 0x51AB_3F19;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..500 {
+            let len = (next() % 600) as usize;
+            let mut buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if len >= 4 && next() % 2 == 0 {
+                buf[0..4].copy_from_slice(b"INDX");
+            }
+            let _ = parse_index_block(&buf, 512);
+            let body = build_record(0x03, 1, 0, &[named_attr(ATTR_INDEX_ROOT, "$I30", &buf)]);
+            let _ = parse(&body);
+        }
     }
 
     #[test]

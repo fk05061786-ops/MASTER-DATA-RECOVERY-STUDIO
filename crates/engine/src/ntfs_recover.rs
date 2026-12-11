@@ -294,6 +294,9 @@ mod tests {
             named_data: vec![],
             attr_list: vec![],
             attr_list_data: None,
+            index_entries: vec![],
+            index_block_size: 0,
+            index_alloc_data: None,
         }
     }
 
