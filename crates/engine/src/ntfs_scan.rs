@@ -393,6 +393,73 @@ fn resolved_file_names(
     None
 }
 
+/// Named streams for a base record: its own, plus extension-resolved ones
+/// referenced by name in its attribute list (deduped by name, first wins).
+fn resolved_named_streams(table: &[Option<NtfsRecord>], base_idx: usize) -> Vec<&NtfsData> {
+    let mut out: Vec<&NtfsData> = Vec::new();
+    let Some(base) = table.get(base_idx).and_then(Option::as_ref) else {
+        return out;
+    };
+    for d in &base.named_data {
+        if !out.iter().any(|x| x.name == d.name) {
+            out.push(d);
+        }
+    }
+    let mut visited: HashSet<usize> = HashSet::new();
+    visited.insert(base_idx);
+    for entry in &base.attr_list {
+        if entry.attr_type != ATTR_DATA_TY || entry.name.is_empty() {
+            continue;
+        }
+        if out.iter().any(|x| x.name == entry.name) {
+            continue;
+        }
+        let Some(eidx) = ref_ok(table, base_idx, entry) else {
+            continue;
+        };
+        if !visited.insert(eidx) {
+            continue;
+        }
+        if let Some(ext) = table[eidx].as_ref() {
+            if let Some(d) = ext.named_data.iter().find(|x| x.name == entry.name) {
+                out.push(d);
+            }
+        }
+    }
+    out
+}
+
+/// Resolve one named stream (empty name = the unnamed stream).
+pub fn resolved_stream_data<'a>(
+    table: &'a [Option<NtfsRecord>],
+    base_idx: usize,
+    stream_name: &str,
+) -> Option<&'a NtfsData> {
+    if stream_name.is_empty() {
+        return resolved_data(table, base_idx);
+    }
+    let base = table.get(base_idx)?.as_ref()?;
+    if let Some(d) = base.named_data.iter().find(|x| x.name == stream_name) {
+        return Some(d);
+    }
+    let mut visited: HashSet<usize> = HashSet::new();
+    visited.insert(base_idx);
+    for entry in &base.attr_list {
+        if entry.attr_type != ATTR_DATA_TY || entry.name != stream_name {
+            continue;
+        }
+        let eidx = ref_ok(table, base_idx, entry)?;
+        if !visited.insert(eidx) {
+            continue;
+        }
+        let ext = table[eidx].as_ref()?;
+        if let Some(d) = ext.named_data.iter().find(|x| x.name == stream_name) {
+            return Some(d);
+        }
+    }
+    None
+}
+
 fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
     // Emit one row per (record, parent) pair: DOS/Win32 aliases of the same
     // file under one parent collapse to the best-ranked name; hard links under
@@ -437,7 +504,7 @@ fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
                 .unwrap_or(0);
             out.push((
                 ScanResult {
-                    path,
+                    path: path.clone(),
                     size,
                     first_cluster,
                     is_deleted: !rec.in_use,
@@ -449,6 +516,31 @@ fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
                 },
                 idx,
             ));
+            for stream in resolved_named_streams(table, idx) {
+                if out.len() >= MAX_ENTRIES {
+                    return out;
+                }
+                let sfc = stream
+                    .runs
+                    .iter()
+                    .find_map(|r| r.lcn)
+                    .and_then(|l| u32::try_from(l).ok())
+                    .unwrap_or(0);
+                out.push((
+                    ScanResult {
+                        path: format!("{}:{}", path, stream.name),
+                        size: stream.real_size,
+                        first_cluster: sfc,
+                        is_deleted: !rec.in_use,
+                        confidence: if rec.in_use {
+                            Confidence::Live
+                        } else {
+                            Confidence::BestEffortGuess
+                        },
+                    },
+                    idx,
+                ));
+            }
         }
     }
     out
@@ -461,6 +553,25 @@ pub fn locate_by_path(table: &[Option<NtfsRecord>], path: &str) -> Option<usize>
         .into_iter()
         .find(|(r, _)| r.path == path)
         .map(|(_, i)| i)
+}
+
+/// Locate a scan path, splitting a trailing `:stream` when it names a real
+/// stream of the located file. Returns (record index, stream name);
+/// stream is empty for the unnamed stream. No match => None (never a
+/// silent fallback to the unnamed stream for an unknown stream name,
+/// except when the whole path matches an unnamed row verbatim).
+pub fn locate_stream_path(table: &[Option<NtfsRecord>], path: &str) -> Option<(usize, String)> {
+    if let Some(pos) = path.rfind(':') {
+        let (base_path, stream) = (&path[..pos], &path[pos + 1..]);
+        if !stream.is_empty() {
+            if let Some(idx) = locate_by_path(table, base_path) {
+                if resolved_stream_data(table, idx, stream).is_some() {
+                    return Some((idx, stream.to_string()));
+                }
+            }
+        }
+    }
+    locate_by_path(table, path).map(|idx| (idx, String::new()))
 }
 
 /// Scan an NTFS volume: read the MFT and emit rows for named base files.
@@ -954,6 +1065,218 @@ mod tests {
 
         let (n, out, in_use) = recover_resolved_path(&img, "/EXT.TXT");
         assert_eq!((n, out.as_slice(), in_use), (5, b"inl!!".as_slice(), true));
+    }
+
+    fn named_resident_attr(name: &str, content: &[u8]) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let content_off = 0x18 + units.len() * 2;
+        let mut a = vec![0u8; content_off + content.len()];
+        a[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[9] = units.len() as u8;
+        a[0x0A..0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+        a[0x10..0x14].copy_from_slice(&(content.len() as u32).to_le_bytes());
+        a[0x14..0x16].copy_from_slice(&(content_off as u16).to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            a[0x18 + i * 2..0x1A + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        a[content_off..content_off + content.len()].copy_from_slice(content);
+        a
+    }
+
+    fn named_nonres_attr(name: &str, real_size: u64, runs: &[u8]) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let runs_off = 0x40 + units.len() * 2;
+        let mut a = vec![0u8; runs_off + runs.len()];
+        a[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[8] = 1;
+        a[9] = units.len() as u8;
+        a[0x0A..0x0C].copy_from_slice(&0x40u16.to_le_bytes());
+        a[0x20..0x22].copy_from_slice(&(runs_off as u16).to_le_bytes());
+        a[0x30..0x38].copy_from_slice(&real_size.to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            a[0x40 + i * 2..0x42 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        a[runs_off..runs_off + runs.len()].copy_from_slice(runs);
+        a
+    }
+
+    fn named_attr_list_entry(typ: u32, record_index: u64, seq: u16, name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let len = 0x1A + units.len() * 2;
+        let mut e = vec![0u8; len];
+        e[0..4].copy_from_slice(&typ.to_le_bytes());
+        e[4..6].copy_from_slice(&(len as u16).to_le_bytes());
+        e[6] = units.len() as u8;
+        e[7] = 0x1A;
+        let record_ref = ((u64::from(seq)) << 48) | (record_index & 0xFFFF_FFFF_FFFF);
+        e[16..24].copy_from_slice(&record_ref.to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            e[0x1A + i * 2..0x1C + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        e
+    }
+
+    /// Record 11: STREAM.TXT with unnamed + alt (resident) + big (LCN 212).
+    fn stream_image(deleted: bool) -> Vec<u8> {
+        let mut img = fixture_image();
+        let flag: u16 = if deleted { 0x00 } else { 0x01 };
+        let rec = build_record(
+            flag,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "STREAM.TXT", 1, 4)),
+                resident_attr(0x80, b"main"),
+                named_resident_attr("alt", b"side"),
+                named_nonres_attr("big", 5, &[0x21, 0x01, 0xD4, 0x00]),
+            ],
+        );
+        write_rec(&mut img, 11, &rec);
+        img[212 * 512..212 * 512 + 5].copy_from_slice(b"big!!");
+        img
+    }
+
+    #[test]
+    fn scan_lists_named_streams() {
+        let img = stream_image(false);
+        let rows = scan(&MemoryDevice::new(img)).unwrap();
+        let main = rows.iter().find(|r| r.path == "/STREAM.TXT").expect("main");
+        assert_eq!(main.size, 4);
+        assert_eq!(main.confidence, Confidence::Live);
+        let alt = rows
+            .iter()
+            .find(|r| r.path == "/STREAM.TXT:alt")
+            .expect("alt row");
+        assert_eq!(alt.size, 4);
+        assert_eq!(alt.confidence, Confidence::Live);
+        let big = rows
+            .iter()
+            .find(|r| r.path == "/STREAM.TXT:big")
+            .expect("big row");
+        assert_eq!(big.size, 5);
+        assert_eq!(big.first_cluster, 212);
+    }
+
+    #[test]
+    fn recover_named_streams_live_and_deleted() {
+        let img = stream_image(false);
+        let dev = MemoryDevice::new(img.clone());
+        let bs = parse_boot_sector(&dev).unwrap();
+        let table = load_records(&dev, &bs).unwrap();
+        let (idx, stream) = locate_stream_path(&table, "/STREAM.TXT:alt").expect("alt locates");
+        assert_eq!(stream, "alt");
+        let mut out = Vec::new();
+        assert_eq!(
+            crate::ntfs_recover::recover_live_resolved_named(
+                &dev, &bs, &table, idx, &stream, &mut out
+            ),
+            Ok(4)
+        );
+        assert_eq!(out, b"side");
+
+        let (idx, stream) = locate_stream_path(&table, "/STREAM.TXT:big").expect("big locates");
+        let mut out = Vec::new();
+        assert_eq!(
+            crate::ntfs_recover::recover_live_resolved_named(
+                &dev, &bs, &table, idx, &stream, &mut out
+            ),
+            Ok(5)
+        );
+        assert_eq!(out, b"big!!");
+
+        // Unknown stream: no locate, no fallback to unnamed.
+        assert!(locate_stream_path(&table, "/STREAM.TXT:nope").is_none());
+
+        // Deleted variant: row is BestEffortGuess, bytes still recover.
+        let img = stream_image(true);
+        assert_eq!(
+            scan_confidence(&img, "/STREAM.TXT:alt"),
+            Confidence::BestEffortGuess
+        );
+        let dev = MemoryDevice::new(img);
+        let bs = parse_boot_sector(&dev).unwrap();
+        let table = load_records(&dev, &bs).unwrap();
+        let (idx, stream) = locate_stream_path(&table, "/STREAM.TXT:alt").expect("alt locates");
+        let mut out = Vec::new();
+        assert_eq!(
+            crate::ntfs_recover::recover_deleted_resolved_named(
+                &dev, &bs, &table, idx, &stream, &mut out
+            ),
+            Ok(4)
+        );
+        assert_eq!(out, b"side");
+    }
+
+    #[test]
+    fn scan_extension_named_stream() {
+        let mut img = fixture_image();
+        let flag: u16 = 0x01;
+        let entries = named_attr_list_entry(0x80, 12, 1, "alt");
+        let base = build_record(
+            flag,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "EXT2.TXT", 1, 4)),
+                resident_attr(0x80, b"main"),
+                resident_attr(0x20, &entries),
+            ],
+        );
+        write_rec(&mut img, 11, &base);
+        let ext = build_record(flag, 1, 11, &[named_resident_attr("alt", b"extside")]);
+        write_rec(&mut img, 12, &ext);
+
+        let rows = scan(&MemoryDevice::new(img.clone())).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.path == "/EXT2.TXT:alt")
+            .expect("extension alt row");
+        assert_eq!(row.size, 7);
+
+        let dev = MemoryDevice::new(img);
+        let bs = parse_boot_sector(&dev).unwrap();
+        let table = load_records(&dev, &bs).unwrap();
+        let (idx, stream) = locate_stream_path(&table, "/EXT2.TXT:alt").expect("locates");
+        let mut out = Vec::new();
+        assert_eq!(
+            crate::ntfs_recover::recover_live_resolved_named(
+                &dev, &bs, &table, idx, &stream, &mut out
+            ),
+            Ok(7)
+        );
+        assert_eq!(out, b"extside");
+    }
+
+    #[test]
+    fn colon_in_stream_name_cannot_forge_separator() {
+        let mut img = fixture_image();
+        let rec = build_record(
+            0x01,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "X.TXT", 1, 1)),
+                resident_attr(0x80, b"m"),
+                named_resident_attr("a:b", b"z"),
+            ],
+        );
+        write_rec(&mut img, 11, &rec);
+        let rows = scan(&MemoryDevice::new(img.clone())).unwrap();
+        assert!(rows.iter().any(|r| r.path == "/X.TXT:a_b"), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.path == "/X.TXT:a:b"), "{rows:?}");
+
+        let dev = MemoryDevice::new(img);
+        let bs = parse_boot_sector(&dev).unwrap();
+        let table = load_records(&dev, &bs).unwrap();
+        let (_, stream) = locate_stream_path(&table, "/X.TXT:a_b").expect("sanitized locates");
+        assert_eq!(stream, "a_b");
+        assert!(locate_stream_path(&table, "/X.TXT:a:b").is_none());
     }
 
     #[test]

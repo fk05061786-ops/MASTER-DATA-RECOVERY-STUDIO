@@ -30,12 +30,13 @@ pub struct NtfsFileName {
     pub size: u64,
 }
 
-/// A parsed `$DATA` attribute (unnamed, base record only).
+/// A parsed `$DATA` attribute. `name` is empty for the unnamed stream.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NtfsData {
+    pub name: String,
     pub real_size: u64,
     pub runs: Vec<NtfsRun>,
-    /// Inline bytes for resident unnamed $DATA; `None` for non-resident.
+    /// Inline bytes for resident $DATA; `None` for non-resident.
     pub resident: Option<Vec<u8>>,
 }
 
@@ -65,7 +66,10 @@ pub struct NtfsRecord {
     pub seq: u16,
     pub base_index: u64,
     pub file_names: Vec<NtfsFileName>,
+    /// Unnamed $DATA (first one wins), as before named streams existed.
     pub data: Option<NtfsData>,
+    /// Named $DATA streams in parse order (first per name wins).
+    pub named_data: Vec<NtfsData>,
     /// Resident-parsed `$ATTRIBUTE_LIST` entries; empty when absent (a
     /// non-resident list is materialized by the scanner in `attr_list_data`).
     pub attr_list: Vec<NtfsAttrListEntry>,
@@ -142,6 +146,7 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
     let mut pos = attr_off;
     let mut file_names = Vec::new();
     let mut data: Option<NtfsData> = None;
+    let mut named_data: Vec<NtfsData> = Vec::new();
     let mut attr_list: Vec<NtfsAttrListEntry> = Vec::new();
     let mut attr_list_data: Option<NtfsData> = None;
     let mut n = 0usize;
@@ -199,6 +204,7 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                 let real_size = le64(&b, pos + 0x30);
                 let runs = parse_runs(&b[pos + runs_off..pos + attr_len])?;
                 attr_list_data = Some(NtfsData {
+                    name: String::new(),
                     real_size,
                     runs,
                     resident: None,
@@ -221,12 +227,17 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
             }
             let content = &b[pos + content_off..pos + content_off + content_len];
             file_names.push(parse_file_name(content)?);
-        } else if typ == ATTR_DATA
-            && name_len == 0
-            && data.is_none()
-            && attr_flags & ATTR_FLAG_UNSUPPORTED_MASK == 0
-        {
-            if non_res == 0 {
+        } else if typ == ATTR_DATA && attr_flags & ATTR_FLAG_UNSUPPORTED_MASK == 0 {
+            // A corrupt stream name skips only this attribute; the rest of
+            // the record (incl. the unnamed stream) remains usable.
+            let stream_name = if name_len == 0 {
+                Some(String::new())
+            } else {
+                parse_stream_name(&b, pos, attr_len, name_len)
+            };
+            let parsed: Option<NtfsData> = if stream_name.is_none() {
+                None
+            } else if non_res == 0 {
                 if attr_len < 0x18 {
                     return Err(NtfsError::Invalid("resident data too short"));
                 }
@@ -239,11 +250,12 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                 {
                     return Err(NtfsError::Invalid("resident data content bounds"));
                 }
-                data = Some(NtfsData {
+                Some(NtfsData {
+                    name: stream_name.clone().unwrap_or_default(),
                     real_size: content_len as u64,
                     runs: vec![],
                     resident: Some(b[pos + content_off..pos + content_off + content_len].to_vec()),
-                });
+                })
             } else if non_res == 1 {
                 if attr_len < 0x40 {
                     return Err(NtfsError::Invalid("nonresident data too short"));
@@ -254,13 +266,25 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                 }
                 let real_size = le64(&b, pos + 0x30);
                 let runs = parse_runs(&b[pos + runs_off..pos + attr_len])?;
-                data = Some(NtfsData {
+                Some(NtfsData {
+                    name: stream_name.clone().unwrap_or_default(),
                     real_size,
                     runs,
                     resident: None,
-                });
+                })
+            } else {
+                // Other non-residency markers: skip.
+                None
+            };
+            if let Some(d) = parsed {
+                if d.name.is_empty() {
+                    if data.is_none() {
+                        data = Some(d);
+                    }
+                } else if !named_data.iter().any(|x| x.name == d.name) {
+                    named_data.push(d);
+                }
             }
-            // Other non-residency markers: skip.
         }
         pos += attr_len;
     }
@@ -272,9 +296,37 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
         base_index,
         file_names,
         data,
+        named_data,
         attr_list,
         attr_list_data,
     })
+}
+
+/// Parse a $DATA stream name (UTF-16 at name_off, +0x0A). `:` is mapped to
+/// `_` so a stream name can never forge a `path:stream` separator.
+fn parse_stream_name(b: &[u8], pos: usize, attr_len: usize, name_len: u8) -> Option<String> {
+    let n = usize::from(name_len);
+    let name_off = usize::from(le16(b, pos + 0x0A));
+    let end = name_off.checked_add(n.checked_mul(2)?)?;
+    if name_off < 0x10 || end > attr_len {
+        return None;
+    }
+    let units: Vec<u16> = (0..n)
+        .map(|i| u16::from_le_bytes([b[pos + name_off + i * 2], b[pos + name_off + i * 2 + 1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    Some(
+        char::decode_utf16(units.iter().copied())
+            .map(|r| {
+                let c = clean_char(r.unwrap_or('\u{FFFD}'));
+                if c == ':' {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Parse `$ATTRIBUTE_LIST` entries (26-byte header each, name at name_off).
@@ -688,6 +740,92 @@ mod tests {
         e.truncate(10);
         let body = build_record(0x01, 1, 0, &[resident_attr(ATTR_ATTRIBUTE_LIST, &e)]);
         assert!(parse(&body).is_err());
+    }
+
+    /// Named resident $DATA: name units between header and content.
+    fn named_resident_attr(name: &str, content: &[u8]) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let content_off = 0x18 + units.len() * 2;
+        let mut a = vec![0u8; content_off + content.len()];
+        a[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        let len = a.len().next_multiple_of(8);
+        a.resize(len, 0);
+        a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        a[9] = units.len() as u8;
+        a[0x0A..0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+        a[0x10..0x14].copy_from_slice(&(content.len() as u32).to_le_bytes());
+        a[0x14..0x16].copy_from_slice(&(content_off as u16).to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            a[0x18 + i * 2..0x1A + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        a[content_off..content_off + content.len()].copy_from_slice(content);
+        a
+    }
+
+    #[test]
+    fn parses_named_data_stream() {
+        let body = build_record(
+            0x01,
+            1,
+            0,
+            &[
+                resident_attr(ATTR_DATA, b"hi"),
+                named_resident_attr("alt", b"xy"),
+            ],
+        );
+        let rec = parse(&body).unwrap();
+        let d = rec.data.expect("unnamed");
+        assert!(d.name.is_empty());
+        assert_eq!(d.resident, Some(b"hi".to_vec()));
+        assert_eq!(rec.named_data.len(), 1);
+        assert_eq!(rec.named_data[0].name, "alt");
+        assert_eq!(rec.named_data[0].real_size, 2);
+        assert_eq!(rec.named_data[0].resident, Some(b"xy".to_vec()));
+    }
+
+    #[test]
+    fn stream_name_colon_and_separators_sanitized() {
+        let body = build_record(0x01, 1, 0, &[named_resident_attr("a:b/c\\d", b"z")]);
+        let rec = parse(&body).unwrap();
+        assert_eq!(rec.named_data.len(), 1);
+        assert_eq!(rec.named_data[0].name, "a_b_c_d");
+    }
+
+    #[test]
+    fn corrupt_stream_name_skips_only_that_stream() {
+        let mut bad = named_resident_attr("alt", b"xy");
+        // name_off far past the attribute.
+        bad[0x0A..0x0C].copy_from_slice(&0x0FE0u16.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[resident_attr(ATTR_DATA, b"hi"), bad]);
+        let rec = parse(&body).unwrap();
+        assert!(rec.data.is_some());
+        assert!(rec.named_data.is_empty());
+    }
+
+    #[test]
+    fn compressed_named_stream_is_skipped() {
+        let mut a = named_resident_attr("alt", b"xy");
+        a[0x0C..0x0E].copy_from_slice(&1u16.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[a]);
+        let rec = parse(&body).unwrap();
+        assert!(rec.named_data.is_empty());
+        assert!(rec.data.is_none());
+    }
+
+    #[test]
+    fn duplicate_stream_name_keeps_first() {
+        let body = build_record(
+            0x01,
+            1,
+            0,
+            &[
+                named_resident_attr("alt", b"one!"),
+                named_resident_attr("alt", b"two!"),
+            ],
+        );
+        let rec = parse(&body).unwrap();
+        assert_eq!(rec.named_data.len(), 1);
+        assert_eq!(rec.named_data[0].resident, Some(b"one!".to_vec()));
     }
 
     #[test]

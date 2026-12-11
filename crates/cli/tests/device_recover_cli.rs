@@ -319,6 +319,25 @@ fn ntfs_write_rec(img: &mut [u8], idx: usize, rec: &[u8]) {
     img[off..off + NTFS_REC].copy_from_slice(rec);
 }
 
+fn ntfs_named_resident_attr(name: &str, content: &[u8]) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let content_off = 0x18 + units.len() * 2;
+    let mut a = vec![0u8; content_off + content.len()];
+    a[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+    let len = a.len().next_multiple_of(8);
+    a.resize(len, 0);
+    a[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+    a[9] = units.len() as u8;
+    a[0x0A..0x0C].copy_from_slice(&0x18u16.to_le_bytes());
+    a[0x10..0x14].copy_from_slice(&(content.len() as u32).to_le_bytes());
+    a[0x14..0x16].copy_from_slice(&(content_off as u16).to_le_bytes());
+    for (i, u) in units.iter().enumerate() {
+        a[0x18 + i * 2..0x1A + i * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    a[content_off..content_off + content.len()].copy_from_slice(content);
+    a
+}
+
 fn ntfs_attr_list_entry(typ: u32, record_index: u64, seq: u16) -> Vec<u8> {
     let mut e = vec![0u8; 0x1A];
     e[0..4].copy_from_slice(&typ.to_le_bytes());
@@ -449,6 +468,32 @@ fn ntfs_image_with_files() -> Vec<u8> {
         &[ntfs_nonres_attr(0x80, 5, &[0x21, 0x01, 0xCB, 0x00])],
     );
     ntfs_write_rec(&mut img, 14, &r14);
+
+    // Record 15: STREAM.TXT live with named stream alt="side".
+    let r15 = ntfs_build_record(
+        0x01,
+        1,
+        0,
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(5, 1, "STREAM.TXT", 1, 4)),
+            ntfs_resident_attr(0x80, b"main"),
+            ntfs_named_resident_attr("alt", b"side"),
+        ],
+    );
+    ntfs_write_rec(&mut img, 15, &r15);
+
+    // Record 10: STREAMDEL.TXT deleted with named stream alt="side".
+    let r16 = ntfs_build_record(
+        0x00,
+        1,
+        0,
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(5, 1, "STREAMDEL.TXT", 1, 4)),
+            ntfs_resident_attr(0x80, b"main"),
+            ntfs_named_resident_attr("alt", b"side"),
+        ],
+    );
+    ntfs_write_rec(&mut img, 10, &r16);
 
     img[200 * 512..200 * 512 + 5].copy_from_slice(b"hello");
     img[201 * 512..201 * 512 + 5].copy_from_slice(b"gone!");
@@ -599,6 +644,86 @@ fn recover_ntfs_deleted_extension_file_marks_unverified() {
     assert!(stdout.contains("NOT verified"), "{stdout}");
     assert!(stdout.contains("NTFS"), "{stdout}");
     assert_eq!(std::fs::read(&out).unwrap(), b"exdel");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn recover_ntfs_named_stream_writes_bytes() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-stream-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-stream-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let o = Command::new(bin())
+        .args([
+            "recover",
+            img.to_str().unwrap(),
+            "/STREAM.TXT:alt",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cli");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("wrote 4 bytes"), "{stdout}");
+    assert!(!stdout.contains("NOT verified"), "{stdout}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"side");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn recover_ntfs_deleted_named_stream_marks_unverified() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-streamdel-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-streamdel-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let o = Command::new(bin())
+        .args([
+            "recover",
+            img.to_str().unwrap(),
+            "/STREAMDEL.TXT:alt",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cli");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("wrote 4 bytes"), "{stdout}");
+    assert!(stdout.contains("NOT verified"), "{stdout}");
+    assert!(stdout.contains("NTFS"), "{stdout}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"side");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn recover_ntfs_unknown_stream_refused() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-nostream-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-nostream-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let o = Command::new(bin())
+        .args([
+            "recover",
+            img.to_str().unwrap(),
+            "/STREAM.TXT:nope",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cli");
+    assert!(!o.status.success(), "unknown stream must be refused");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("path not found"), "{stderr}");
+    assert!(!out.exists(), "must not create output for unknown stream");
 
     std::fs::remove_file(&img).ok();
     std::fs::remove_file(&out).ok();

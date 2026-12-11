@@ -77,7 +77,7 @@ pub fn recover_live_resolved(
     base_index: usize,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
-    recover_resolved(dev, bs, table, base_index, out)
+    recover_resolved(dev, bs, table, base_index, out, "")
 }
 
 /// Deleted file resolved through the record table (see `recover_live_resolved`).
@@ -89,7 +89,32 @@ pub fn recover_deleted_resolved(
     base_index: usize,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
-    recover_resolved(dev, bs, table, base_index, out)
+    recover_resolved(dev, bs, table, base_index, out, "")
+}
+
+/// Live named-$DATA-stream extraction through the record table. An unknown
+/// stream is refused; deleted files stay best-effort (caller's label duty).
+pub fn recover_live_resolved_named(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    table: &[Option<NtfsRecord>],
+    base_index: usize,
+    stream_name: &str,
+    out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    recover_resolved(dev, bs, table, base_index, out, stream_name)
+}
+
+/// Deleted named-$DATA-stream extraction (see `recover_live_resolved_named`).
+pub fn recover_deleted_resolved_named(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    table: &[Option<NtfsRecord>],
+    base_index: usize,
+    stream_name: &str,
+    out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    recover_resolved(dev, bs, table, base_index, out, stream_name)
 }
 
 fn recover_resolved(
@@ -98,6 +123,7 @@ fn recover_resolved(
     table: &[Option<NtfsRecord>],
     base_index: usize,
     out: &mut dyn Write,
+    stream_name: &str,
 ) -> Result<u64, RecoverError> {
     let Some(base) = table.get(base_index).and_then(Option::as_ref) else {
         return Err(RecoverError::Invalid("record index out of bounds"));
@@ -108,8 +134,14 @@ fn recover_resolved(
     if base.base_index != 0 {
         return Err(RecoverError::Unsupported("extension record"));
     }
-    let Some(data) = crate::ntfs_scan::resolved_data(table, base_index) else {
-        return Err(RecoverError::Unsupported("no $DATA attribute"));
+    if stream_name.is_empty() {
+        let Some(data) = crate::ntfs_scan::resolved_data(table, base_index) else {
+            return Err(RecoverError::Unsupported("no $DATA attribute"));
+        };
+        return recover_data(dev, bs, data, out);
+    }
+    let Some(data) = crate::ntfs_scan::resolved_stream_data(table, base_index, stream_name) else {
+        return Err(RecoverError::Unsupported("unknown $DATA stream"));
     };
     recover_data(dev, bs, data, out)
 }
@@ -259,6 +291,7 @@ mod tests {
             base_index: 0,
             file_names: vec![],
             data,
+            named_data: vec![],
             attr_list: vec![],
             attr_list_data: None,
         }
@@ -295,6 +328,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 4,
                 runs: vec![],
                 resident: Some(b"kid!".to_vec()),
@@ -311,6 +345,7 @@ mod tests {
         let rec = record(
             false,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 4,
                 runs: vec![],
                 resident: Some(b"kid!".to_vec()),
@@ -327,6 +362,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 5,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
@@ -345,6 +381,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 600,
                 runs: vec![run(Some(10), 1), run(Some(20), 1)],
                 resident: None,
@@ -364,6 +401,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 600,
                 runs: vec![run(None, 1), run(Some(20), 1)],
                 resident: None,
@@ -382,6 +420,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 5,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
@@ -399,6 +438,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 1000,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
@@ -418,6 +458,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 10,
                 runs: vec![run(Some(600), 1)],
                 resident: None,
@@ -437,6 +478,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: MAX_RECOVER_BYTES + 1,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
@@ -457,6 +499,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 10,
                 runs,
                 resident: None,
@@ -488,6 +531,7 @@ mod tests {
         let mut rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 1,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
@@ -508,6 +552,7 @@ mod tests {
         let mut rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 1,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
@@ -528,6 +573,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 0,
                 runs: vec![],
                 resident: Some(vec![]),
@@ -540,6 +586,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 0,
                 runs: vec![],
                 resident: None,
@@ -556,6 +603,7 @@ mod tests {
         let rec = record(
             true,
             Some(NtfsData {
+                name: String::new(),
                 real_size: 2,
                 runs: vec![],
                 resident: Some(b"hi".to_vec()),
@@ -589,6 +637,7 @@ mod tests {
     fn resolved_extension_resident_recovers_inline_bytes() {
         let dev = image(&[]);
         let table = table_with_extension(Some(NtfsData {
+            name: String::new(),
             real_size: 5,
             runs: vec![],
             resident: Some(b"inl!!".to_vec()),
@@ -605,6 +654,7 @@ mod tests {
     fn resolved_extension_nonresident_recovers_runs() {
         let dev = image(&[(200, b"hello")]);
         let mut table = table_with_extension(Some(NtfsData {
+            name: String::new(),
             real_size: 5,
             runs: vec![run(Some(200), 1)],
             resident: None,
@@ -640,6 +690,48 @@ mod tests {
             recover_live_resolved(&dev, &bs(), &table, 0, &mut out),
             Err(RecoverError::Unsupported(_))
         ));
+        assert!(out.is_empty());
+    }
+
+    fn named_data(name: &str, bytes: &[u8]) -> NtfsData {
+        NtfsData {
+            name: name.to_string(),
+            real_size: bytes.len() as u64,
+            runs: vec![],
+            resident: Some(bytes.to_vec()),
+        }
+    }
+
+    #[test]
+    fn resolved_named_stream_recovers() {
+        let dev = image(&[]);
+        let mut base = record(true, None);
+        base.named_data = vec![named_data("alt", b"side")];
+        let table = vec![Some(base)];
+        let mut out = Vec::new();
+        assert_eq!(
+            recover_live_resolved_named(&dev, &bs(), &table, 0, "alt", &mut out),
+            Ok(4)
+        );
+        assert_eq!(out, b"side");
+    }
+
+    #[test]
+    fn resolved_unknown_stream_is_refused_and_writes_nothing() {
+        let dev = image(&[]);
+        let mut base = record(true, None);
+        base.named_data = vec![named_data("alt", b"side")];
+        let table = vec![Some(base)];
+        let mut out = Vec::new();
+        assert_eq!(
+            recover_live_resolved_named(&dev, &bs(), &table, 0, "nope", &mut out),
+            Err(RecoverError::Unsupported("unknown $DATA stream"))
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            recover_deleted_resolved_named(&dev, &bs(), &table, 0, "nope", &mut out),
+            Err(RecoverError::Unsupported("unknown $DATA stream"))
+        );
         assert!(out.is_empty());
     }
 
@@ -683,6 +775,7 @@ mod tests {
             let rec = record(
                 next() % 2 == 0,
                 Some(NtfsData {
+                    name: String::new(),
                     real_size,
                     runs,
                     resident,

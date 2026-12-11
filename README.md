@@ -9,7 +9,8 @@ separate, non-existing file; recovered deleted files are never claimed verified.
 non-resident data, including $DATA located in extension records via
 `$ATTRIBUTE_LIST`). Deleted NTFS files reuse their retained runlist and are
 always reported best-effort/unverified — never treat them as verified.
-Compressed/encrypted data, named streams and index roots are not supported.
+Compressed/encrypted data and index roots are not supported.
+Named $DATA streams are listed and recovered with `path:stream` syntax.
 
 Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names,
 filesystem detection, exFAT boot sector + directory entries + FAT chain walk + directory scan
