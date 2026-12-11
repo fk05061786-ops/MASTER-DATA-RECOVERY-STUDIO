@@ -14,7 +14,9 @@ directory index ($I30) are also listed; deleted ones stay unverified.
 Named $DATA streams are listed and recovered with `path:stream` syntax.
 `carve` deep-scans a whole image/device for PNG/JPEG/PDF signatures and extracts
 hits by offset; carved output is signature-based and always unverified (false
-positives and truncated fragmented files are possible).
+positives and truncated fragmented files are possible). exFAT `scan` verifies
+up-case name hashes when a valid up-case table is present (mismatches list
+best-effort, never Live).
 
 Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names,
 filesystem detection, exFAT boot sector + directory entries + FAT chain walk + directory scan

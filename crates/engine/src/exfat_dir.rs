@@ -1,6 +1,10 @@
 //! exFAT 32-byte directory entry parser (file + stream + name sets).
 //! Input is untrusted.
 
+use crate::exfat::ExFatBootSector;
+use crate::exfat_recover::{follow_chain, read_cluster};
+use mdrs_ports::ReadOnlyDevice;
+
 /// File directory entry type (in-use bit set).
 const TYPE_FILE: u8 = 0xC0;
 /// File directory entry type (deleted: in-use bit clear).
@@ -13,6 +17,10 @@ const TYPE_STREAM_DELETED: u8 = 0x05;
 const TYPE_NAME: u8 = 0xC1;
 /// File name (deleted).
 const TYPE_NAME_DELETED: u8 = 0x41;
+/// Up-case table primary entry (in-use).
+const TYPE_UPCASE: u8 = 0x82;
+/// Hard cap on up-case table bytes loaded from a (hostile) volume.
+const MAX_UPCASE_BYTES: u64 = 4 << 20;
 
 const ATTR_DIRECTORY: u16 = 0x10;
 
@@ -32,6 +40,19 @@ pub struct ExFatDirEntry {
     pub attributes: u16,
     /// False when the set checksum did not match (unverified name/metadata).
     pub checksum_ok: bool,
+    /// Name hash stored in the stream entry (bytes 2..4).
+    pub name_hash: u16,
+    /// `Some(true/false)` when an up-case table was loaded and the name hash
+    /// verified/mismatched; `None` when no usable table was present.
+    pub hash_ok: Option<bool>,
+}
+
+/// Location of the up-case table from its root-directory primary entry.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UpcaseRef {
+    pub checksum: u32,
+    pub first_cluster: u32,
+    pub data_length: u64,
 }
 
 /// exFAT directory-entry-set checksum: rotate-right-1 then add, 16-bit.
@@ -114,11 +135,13 @@ pub fn parse_dir(buf: &[u8]) -> Vec<ExFatDirEntry> {
         let mut first_cluster = 0u32;
         let mut size = 0u64;
         let mut valid_data_length = 0u64;
+        let mut name_hash = 0u16;
         let mut name_ents: Vec<[u8; 32]> = Vec::new();
 
         for c in &chunks[i + 1..set_end] {
             match c[0] {
                 TYPE_STREAM | TYPE_STREAM_DELETED => {
+                    name_hash = u16::from_le_bytes([c[2], c[3]]);
                     valid_data_length = u64::from_le_bytes(c[8..16].try_into().unwrap());
                     first_cluster = u32::from_le_bytes(c[16..20].try_into().unwrap());
                     size = u32::from_le_bytes(c[20..24].try_into().unwrap()) as u64;
@@ -151,10 +174,117 @@ pub fn parse_dir(buf: &[u8]) -> Vec<ExFatDirEntry> {
             valid_data_length,
             attributes,
             checksum_ok,
+            name_hash,
+            hash_ok: None,
         });
         i = set_end;
     }
     out
+}
+
+/// Find the in-use up-case table primary entry in a root directory buffer.
+pub fn find_upcase_entry(buf: &[u8]) -> Option<UpcaseRef> {
+    let (chunks, _rem) = buf.as_chunks::<32>();
+    for e in chunks {
+        if e[0] == TYPE_UPCASE {
+            return Some(UpcaseRef {
+                checksum: u32::from_le_bytes(e[2..6].try_into().ok()?),
+                first_cluster: u32::from_le_bytes(e[20..24].try_into().ok()?),
+                data_length: u64::from_le_bytes(e[24..32].try_into().ok()?),
+            });
+        }
+        if e[0] == 0x00 {
+            break;
+        }
+    }
+    None
+}
+
+/// Up-case table checksum: rotate-right-1 then add, 32-bit accumulator.
+pub fn upcase_table_checksum(bytes: &[u8]) -> u32 {
+    let mut sum: u32 = 0;
+    for &b in bytes {
+        sum = sum.rotate_right(1).wrapping_add(u32::from(b));
+    }
+    sum
+}
+
+/// Load and checksum-verify the up-case table named by the root directory.
+/// Any failure (missing entry, out-of-bounds cluster, oversize, odd length,
+/// checksum mismatch, broken chain) yields None — never a partial table.
+pub fn load_upcase_table(
+    dev: &dyn ReadOnlyDevice,
+    bs: &ExFatBootSector,
+    root_buf: &[u8],
+) -> Option<Vec<u16>> {
+    let r = find_upcase_entry(root_buf)?;
+    if r.first_cluster < 2 || r.first_cluster > bs.cluster_count.saturating_add(1) {
+        return None;
+    }
+    if r.data_length == 0 || r.data_length % 2 != 0 || r.data_length > MAX_UPCASE_BYTES {
+        return None;
+    }
+    let chain = follow_chain(dev, bs, r.first_cluster).ok()?;
+    let want = usize::try_from(r.data_length).ok()?;
+    let mut bytes: Vec<u8> = Vec::new();
+    for c in chain {
+        if bytes.len() >= want {
+            break;
+        }
+        bytes.extend_from_slice(&read_cluster(dev, bs, c).ok()?);
+    }
+    bytes.truncate(want);
+    if bytes.len() != want || upcase_table_checksum(&bytes) != r.checksum {
+        return None;
+    }
+    let (chunks, _rem) = bytes.as_chunks::<2>();
+    Some(
+        chunks
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect::<Vec<u16>>(),
+    )
+}
+
+/// Map one UTF-16 code unit through a (possibly range-compressed) up-case
+/// table. `0xFFFF` escapes to a run: next unit is the extra count, the one
+/// after is the base mapping for the escapee's codepoint, incrementing.
+/// Codepoints past the table map to themselves.
+pub fn upcase_lookup(table: &[u16], ch: u16) -> u16 {
+    let target = u32::from(ch);
+    let mut cp: u32 = 0;
+    let mut i = 0usize;
+    while i < table.len() {
+        let v = table[i];
+        if v == 0xFFFF {
+            if i + 2 >= table.len() {
+                return ch;
+            }
+            let skip = u32::from(table[i + 1]);
+            let base = u32::from(table[i + 2]);
+            if target >= cp && target <= cp.saturating_add(skip) {
+                return (base + (target - cp)) as u16;
+            }
+            cp = cp.saturating_add(skip).saturating_add(1);
+            i += 3;
+        } else {
+            if cp == target {
+                return v;
+            }
+            cp += 1;
+            i += 1;
+        }
+    }
+    ch
+}
+
+/// exFAT name hash: rotate-left-5 then add the up-cased code unit, per char.
+pub fn compute_name_hash(table: &[u16], name: &str) -> u16 {
+    let mut hash: u16 = 0;
+    for unit in name.encode_utf16() {
+        hash = hash.rotate_left(5).wrapping_add(upcase_lookup(table, unit));
+    }
+    hash
 }
 
 #[cfg(test)]
@@ -262,6 +392,65 @@ mod tests {
         let d = parse_dir(&buf);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].name, "a.txt");
+    }
+
+    #[test]
+    fn name_hash_captured_from_stream_entry() {
+        let mut set = file_set("x.txt", false, false, 3, 1);
+        set[1][2..4].copy_from_slice(&0xBEEFu16.to_le_bytes());
+        let mut raw = Vec::new();
+        for e in &set {
+            raw.extend_from_slice(e);
+        }
+        let sum = set_checksum(&raw);
+        set[0][2..4].copy_from_slice(&sum.to_le_bytes());
+        let d = parse_dir(&to_buf(&set));
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].name_hash, 0xBEEF);
+        assert_eq!(d[0].hash_ok, None);
+    }
+
+    fn identity_table() -> Vec<u16> {
+        (0..256u16)
+            .map(|c| {
+                if (b'a' as u16..=b'z' as u16).contains(&c) {
+                    c - 32
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn upcase_lookup_plain_and_range() {
+        let t = identity_table();
+        assert_eq!(upcase_lookup(&t, u16::from(b'a')), u16::from(b'A'));
+        assert_eq!(upcase_lookup(&t, u16::from(b'A')), u16::from(b'A'));
+        assert_eq!(upcase_lookup(&t, 0xE9), 0xE9);
+        // Range escape at codepoint 97 ('a'): skip=2, base 'A' covers a,b,c.
+        let mut r: Vec<u16> = (0..97u16).collect();
+        r.extend_from_slice(&[0xFFFF, 2, u16::from(b'A')]);
+        assert_eq!(upcase_lookup(&r, u16::from(b'a')), u16::from(b'A'));
+        assert_eq!(upcase_lookup(&r, u16::from(b'b')), u16::from(b'B'));
+        assert_eq!(upcase_lookup(&r, u16::from(b'c')), u16::from(b'C'));
+        assert_eq!(upcase_lookup(&r, u16::from(b'd')), u16::from(b'd'));
+        // Truncated escape: identity, no panic.
+        assert_eq!(
+            upcase_lookup(&[0xFFFF, 5], u16::from(b'x')),
+            u16::from(b'x')
+        );
+    }
+
+    #[test]
+    fn compute_name_hash_known_values() {
+        let t = identity_table();
+        assert_eq!(compute_name_hash(&t, ""), 0);
+        assert_eq!(compute_name_hash(&t, "a"), u16::from(b'A'));
+        // rotate-left-5(65) = 2080; + 'B' (66) = 2146. Case-insensitive via table.
+        assert_eq!(compute_name_hash(&t, "Ab"), 2146);
+        assert_eq!(compute_name_hash(&t, "ab"), 2146);
+        assert_eq!(compute_name_hash(&t, "AB"), 2146);
     }
 
     #[test]

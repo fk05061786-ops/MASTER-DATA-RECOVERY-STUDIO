@@ -74,7 +74,15 @@
   without a footer in cap are dropped; `carve` subcommand lists hits as
   `CARVED (unverified signature hit)` and extracts by re-validated offset with
   conflict/`create_new` rules; carved output is always NOT verified
-- 209 engine + 25 ports + 6 engine E2E + 12 CLI unit + 20 CLI binary tests (272 total),
+- M4 Step 5 (subset): exFAT upcase-hash verification + deterministic fuzz corpus —
+  stream-entry name hashes captured; up-case table located from the root entry,
+  bounds/cap/cluster-checked, table-checksum-verified (32-bit rotate-add) before
+  use; rotate-left-5 name hash computed over up-cased names; Live requires set
+  checksum OK and (when a usable table exists) hash match — mismatches list as
+  BestEffortGuess, never Live; seeded in-tree fuzz corpus (fixed xorshift seeds)
+  drives all boot/record/dir parsers, scan entrypoints and the carver asserting
+  no-panic on garbage
+- 216 engine + 25 ports + 6 engine E2E + 5 fuzz corpus + 12 CLI unit + 20 CLI binary tests (284 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
 - `cargo check --workspace --target x86_64-pc-windows-msvc` passes (compile-only; no Windows hardware execution)
@@ -98,6 +106,8 @@
   false-positive hits; fragmented files carve truncated — carved output is never
   verified
 - Fragmented or overwritten deleted files (guess may be wrong)
-- exFAT upcase-table name hash (checksum_ok flag only; hash not verified)
+- exFAT name hash is verified only when a usable upcase table is present (valid
+  table checksum, in-bounds clusters, within cap); otherwise `hash_ok` is None
+  and names rely on the directory-set checksum alone
 - UI (Tauri/React), licensing, installer, SBOM, legal review
-- Fuzzing beyond simple random-input tests
+- Coverage-guided fuzzing (cargo-fuzz) beyond the in-tree deterministic corpus

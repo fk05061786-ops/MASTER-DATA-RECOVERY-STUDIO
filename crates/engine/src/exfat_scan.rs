@@ -1,7 +1,7 @@
 //! exFAT directory walk producing live and deleted entries. Input is untrusted.
 
 use crate::exfat::ExFatBootSector;
-use crate::exfat_dir::parse_dir;
+use crate::exfat_dir::{compute_name_hash, load_upcase_table, parse_dir};
 use crate::exfat_recover::{follow_chain, read_cluster, RecoverError};
 use crate::scan_types::{Confidence, ScanResult, MAX_DEPTH, MAX_ENTRIES};
 use mdrs_ports::ReadOnlyDevice;
@@ -12,6 +12,7 @@ struct Walker<'a> {
     bs: &'a ExFatBootSector,
     visited: HashSet<u32>,
     out: Vec<ScanResult>,
+    upcase: Option<Vec<u16>>,
 }
 
 impl Walker<'_> {
@@ -24,7 +25,10 @@ impl Walker<'_> {
         for c in chain {
             buf.extend_from_slice(&read_cluster(self.dev, self.bs, c)?);
         }
-        for e in parse_dir(&buf) {
+        for mut e in parse_dir(&buf) {
+            if let Some(table) = &self.upcase {
+                e.hash_ok = Some(compute_name_hash(table, &e.name) == e.name_hash);
+            }
             if self.out.len() >= MAX_ENTRIES {
                 return Ok(());
             }
@@ -44,7 +48,9 @@ impl Walker<'_> {
                 size: e.size,
                 first_cluster: e.first_cluster,
                 is_deleted: e.is_deleted,
-                confidence: if e.is_deleted {
+                // Live requires a verified set checksum and (when an up-case
+                // table was available) a matching name hash.
+                confidence: if e.is_deleted || !e.checksum_ok || e.hash_ok == Some(false) {
                     Confidence::BestEffortGuess
                 } else {
                     Confidence::Live
@@ -60,11 +66,23 @@ pub fn scan(
     dev: &dyn ReadOnlyDevice,
     bs: &ExFatBootSector,
 ) -> Result<Vec<ScanResult>, RecoverError> {
+    // Load the up-case table once from the root directory (if usable) so
+    // name hashes can be verified during the walk. Any failure leaves
+    // hash_ok as None and today's behaviour unchanged.
+    let upcase = (|| {
+        let chain = follow_chain(dev, bs, bs.root_cluster).ok()?;
+        let mut buf = Vec::new();
+        for c in chain {
+            buf.extend_from_slice(&read_cluster(dev, bs, c).ok()?);
+        }
+        load_upcase_table(dev, bs, &buf)
+    })();
     let mut w = Walker {
         dev,
         bs,
         visited: HashSet::new(),
         out: Vec::new(),
+        upcase,
     };
     w.walk(bs.root_cluster, "", 0)?;
     Ok(w.out)
@@ -227,6 +245,103 @@ mod tests {
         set_fat(&mut v, 2, EOC);
         let r = run(v);
         assert!(r.is_empty());
+    }
+
+    fn upcase_table() -> (Vec<u16>, Vec<u8>) {
+        let units: Vec<u16> = (0..256u16)
+            .map(|c| {
+                if (b'a' as u16..=b'z' as u16).contains(&c) {
+                    c - 32
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        for u in &units {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        (units, bytes)
+    }
+
+    fn patch_hash(set: &mut [[u8; 32]], hash: u16) {
+        set[1][2..4].copy_from_slice(&hash.to_le_bytes());
+        let mut raw = Vec::new();
+        for e in set.iter() {
+            raw.extend_from_slice(e);
+        }
+        let mut sum: u16 = 0;
+        for (i, &b) in raw.iter().enumerate() {
+            let byte = if i < 32 && (i == 2 || i == 3) { 0 } else { b };
+            sum = sum.rotate_right(1).wrapping_add(u16::from(byte));
+        }
+        set[0][2..4].copy_from_slice(&sum.to_le_bytes());
+    }
+
+    fn put_upcase_entry(v: &mut [u8], slot: usize, checksum: u32, cluster: u32, len: u64) {
+        let o = coff(2) + slot * 32;
+        v[o] = 0x82;
+        v[o + 2..o + 6].copy_from_slice(&checksum.to_le_bytes());
+        v[o + 20..o + 24].copy_from_slice(&cluster.to_le_bytes());
+        v[o + 24..o + 32].copy_from_slice(&len.to_le_bytes());
+    }
+
+    fn image_with_upcase(
+        hash_delta: u16,
+        corrupt_table_checksum: bool,
+        table_cluster: u32,
+    ) -> Vec<u8> {
+        let (units, bytes) = upcase_table();
+        let good_checksum = crate::exfat_dir::upcase_table_checksum(&bytes);
+        let mut v = image();
+        set_fat(&mut v, 2, EOC);
+        if (2..=51).contains(&table_cluster) {
+            set_fat(&mut v, table_cluster as usize, EOC);
+            v[coff(table_cluster as usize)..coff(table_cluster as usize) + bytes.len()]
+                .copy_from_slice(&bytes);
+        }
+        let mut set = file_set("live.txt", false, false, 5, 100);
+        let h = compute_name_hash(&units, "live.txt").wrapping_add(hash_delta);
+        patch_hash(&mut set, h);
+        put_set(&mut v, 2, 0, &set);
+        let csum = if corrupt_table_checksum {
+            good_checksum ^ 0xFFFF_FFFF
+        } else {
+            good_checksum
+        };
+        put_upcase_entry(&mut v, 3, csum, table_cluster, bytes.len() as u64);
+        v
+    }
+
+    #[test]
+    fn valid_upcase_hash_keeps_live() {
+        let r = run(image_with_upcase(0, false, 3));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].path, "/live.txt");
+        assert_eq!(r[0].confidence, Confidence::Live);
+    }
+
+    #[test]
+    fn mismatched_upcase_hash_downgrades_live() {
+        let r = run(image_with_upcase(1, false, 3));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].path, "/live.txt");
+        assert!(!r[0].is_deleted);
+        assert_eq!(r[0].confidence, Confidence::BestEffortGuess);
+    }
+
+    #[test]
+    fn bad_upcase_checksum_table_is_ignored() {
+        let r = run(image_with_upcase(7, true, 3));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].confidence, Confidence::Live);
+    }
+
+    #[test]
+    fn upcase_cluster_out_of_bounds_is_ignored() {
+        let r = run(image_with_upcase(7, false, 9999));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].confidence, Confidence::Live);
     }
 
     #[test]
