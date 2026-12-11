@@ -3,7 +3,7 @@
 //! is read or written.
 
 use crate::ntfs::NtfsBootSector;
-use crate::ntfs_mft::NtfsRecord;
+use crate::ntfs_mft::{NtfsData, NtfsRecord};
 use mdrs_ports::{DeviceError, ReadOnlyDevice};
 use std::fmt;
 use std::io::Write;
@@ -67,6 +67,53 @@ pub fn recover_deleted(
     recover_record(dev, bs, record, out)
 }
 
+/// Live file resolved through the record table: `$DATA` may live in an
+/// extension record referenced by the base record's `$ATTRIBUTE_LIST`.
+/// Returns bytes written.
+pub fn recover_live_resolved(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    table: &[Option<NtfsRecord>],
+    base_index: usize,
+    out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    recover_resolved(dev, bs, table, base_index, out)
+}
+
+/// Deleted file resolved through the record table (see `recover_live_resolved`).
+/// Best-effort only; callers must label it NOT verified.
+pub fn recover_deleted_resolved(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    table: &[Option<NtfsRecord>],
+    base_index: usize,
+    out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    recover_resolved(dev, bs, table, base_index, out)
+}
+
+fn recover_resolved(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    table: &[Option<NtfsRecord>],
+    base_index: usize,
+    out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    let Some(base) = table.get(base_index).and_then(Option::as_ref) else {
+        return Err(RecoverError::Invalid("record index out of bounds"));
+    };
+    if base.is_dir {
+        return Err(RecoverError::Unsupported("directory record"));
+    }
+    if base.base_index != 0 {
+        return Err(RecoverError::Unsupported("extension record"));
+    }
+    let Some(data) = crate::ntfs_scan::resolved_data(table, base_index) else {
+        return Err(RecoverError::Unsupported("no $DATA attribute"));
+    };
+    recover_data(dev, bs, data, out)
+}
+
 fn recover_record(
     dev: &dyn ReadOnlyDevice,
     bs: &NtfsBootSector,
@@ -82,6 +129,15 @@ fn recover_record(
     let Some(data) = record.data.as_ref() else {
         return Err(RecoverError::Unsupported("no $DATA attribute"));
     };
+    recover_data(dev, bs, data, out)
+}
+
+fn recover_data(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    data: &NtfsData,
+    out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
     let cs = u64::from(bs.cluster_size);
     if cs == 0 || bs.sectors_per_cluster == 0 {
         return Err(RecoverError::Invalid("cluster geometry"));
@@ -203,6 +259,8 @@ mod tests {
             base_index: 0,
             file_names: vec![],
             data,
+            attr_list: vec![],
+            attr_list_data: None,
         }
     }
 
@@ -506,6 +564,83 @@ mod tests {
         let mut w = FailWriter;
         let res = recover_live(&dev, &bs(), &rec, &mut w);
         assert!(matches!(res, Err(RecoverError::Output(_))));
+    }
+
+    fn ext_entry(record_index: u64, seq: u16) -> crate::ntfs_mft::NtfsAttrListEntry {
+        crate::ntfs_mft::NtfsAttrListEntry {
+            attr_type: 0x80,
+            lowest_vcn: 0,
+            record_index,
+            seq,
+            attr_id: 0,
+            name: String::new(),
+        }
+    }
+
+    fn table_with_extension(ext_data: Option<NtfsData>) -> Vec<Option<NtfsRecord>> {
+        let mut base = record(true, None);
+        base.attr_list = vec![ext_entry(1, 1)];
+        let mut ext = record(true, ext_data);
+        ext.base_index = 0;
+        vec![Some(base), Some(ext)]
+    }
+
+    #[test]
+    fn resolved_extension_resident_recovers_inline_bytes() {
+        let dev = image(&[]);
+        let table = table_with_extension(Some(NtfsData {
+            real_size: 5,
+            runs: vec![],
+            resident: Some(b"inl!!".to_vec()),
+        }));
+        let mut out = Vec::new();
+        assert_eq!(
+            recover_live_resolved(&dev, &bs(), &table, 0, &mut out),
+            Ok(5)
+        );
+        assert_eq!(out, b"inl!!");
+    }
+
+    #[test]
+    fn resolved_extension_nonresident_recovers_runs() {
+        let dev = image(&[(200, b"hello")]);
+        let mut table = table_with_extension(Some(NtfsData {
+            real_size: 5,
+            runs: vec![run(Some(200), 1)],
+            resident: None,
+        }));
+        table[1].as_mut().unwrap().base_index = 0;
+        let mut out = Vec::new();
+        assert_eq!(
+            recover_deleted_resolved(&dev, &bs(), &table, 0, &mut out),
+            Ok(5)
+        );
+        assert_eq!(out, b"hello");
+    }
+
+    #[test]
+    fn resolved_unresolved_extension_is_unsupported_and_writes_nothing() {
+        let dev = image(&[]);
+        // Self-cycle: entry points back at the base record, which has no data.
+        let mut base = record(true, None);
+        base.attr_list = vec![ext_entry(0, 1)];
+        let table = vec![Some(base)];
+        let mut out = Vec::new();
+        assert_eq!(
+            recover_live_resolved(&dev, &bs(), &table, 0, &mut out),
+            Err(RecoverError::Unsupported("no $DATA attribute"))
+        );
+        assert!(out.is_empty());
+        // Out-of-bounds reference.
+        let mut base = record(true, None);
+        base.attr_list = vec![ext_entry(99, 1)];
+        let table = vec![Some(base)];
+        let mut out = Vec::new();
+        assert!(matches!(
+            recover_live_resolved(&dev, &bs(), &table, 0, &mut out),
+            Err(RecoverError::Unsupported(_))
+        ));
+        assert!(out.is_empty());
     }
 
     #[test]

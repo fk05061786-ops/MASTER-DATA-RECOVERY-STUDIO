@@ -5,10 +5,18 @@
 //! is depth-limited (`MAX_DEPTH`) and entry-capped (`MAX_ENTRIES`).
 
 use super::ntfs::{parse_boot_sector, NtfsBootSector, NtfsError};
-use super::ntfs_mft::{parse_record, NtfsFileName, NtfsRecord, NtfsRun};
+use super::ntfs_mft::{
+    parse_attr_list_entries, parse_record, NtfsAttrListEntry, NtfsData, NtfsFileName, NtfsRecord,
+    NtfsRun,
+};
 use super::scan_types::{Confidence, ScanResult, MAX_DEPTH, MAX_ENTRIES};
 use mdrs_ports::ReadOnlyDevice;
 use std::collections::HashSet;
+
+/// Hard cap on materialized non-resident attribute-list bytes.
+const MAX_ATTR_LIST_BYTES: u64 = 1 << 20;
+const ATTR_FILE_NAME_TY: u32 = 0x30;
+const ATTR_DATA_TY: u32 = 0x80;
 
 /// A contiguous piece of the MFT on disk.
 #[derive(Debug, PartialEq, Eq)]
@@ -227,7 +235,162 @@ pub fn load_records(
         .and_then(Option::as_ref)
         .ok_or(NtfsError::Invalid("missing root directory record"))?;
 
+    // Materialize non-resident attribute lists (best-effort: any failure
+    // leaves the entries empty and resolution falls back to base-only).
+    let mut table = table;
+    let mut materialized: Vec<(usize, Vec<NtfsAttrListEntry>)> = Vec::new();
+    for (idx, rec_opt) in table.iter().enumerate() {
+        let Some(rec) = rec_opt.as_ref() else {
+            continue;
+        };
+        if !rec.attr_list.is_empty() {
+            continue;
+        }
+        if let Some(list_data) = &rec.attr_list_data {
+            if let Ok(bytes) = read_attr_list_bytes(dev, bs, list_data) {
+                if let Ok(entries) = parse_attr_list_entries(&bytes) {
+                    materialized.push((idx, entries));
+                }
+            }
+        }
+    }
+    for (idx, entries) in materialized {
+        if let Some(Some(rec)) = table.get_mut(idx) {
+            rec.attr_list = entries;
+        }
+    }
+
     Ok(table)
+}
+
+/// Read a non-resident attribute list's bytes through its runs (bounded).
+fn read_attr_list_bytes(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    data: &NtfsData,
+) -> Result<Vec<u8>, NtfsError> {
+    if data.real_size > MAX_ATTR_LIST_BYTES {
+        return Err(NtfsError::Invalid("attribute list too large"));
+    }
+    let cs = u64::from(bs.cluster_size);
+    if cs == 0 || bs.sectors_per_cluster == 0 {
+        return Err(NtfsError::Invalid("cluster geometry"));
+    }
+    let total_clusters = bs.total_sectors / u64::from(bs.sectors_per_cluster);
+    let mut out: Vec<u8> = Vec::with_capacity(data.real_size as usize);
+    let mut remaining = data.real_size;
+    for run in &data.runs {
+        if remaining == 0 {
+            break;
+        }
+        let lcn = run.lcn.ok_or(NtfsError::Invalid("sparse attribute list"))?;
+        let run_bytes = run
+            .len_clusters
+            .checked_mul(cs)
+            .ok_or(NtfsError::Invalid("attribute list run overflow"))?;
+        let take = run_bytes.min(remaining);
+        let end = lcn
+            .checked_add(take.div_ceil(cs))
+            .ok_or(NtfsError::Invalid("attribute list run overflow"))?;
+        if end > total_clusters {
+            return Err(NtfsError::Invalid("attribute list run past volume"));
+        }
+        let abs = lcn
+            .checked_mul(cs)
+            .ok_or(NtfsError::Invalid("attribute list run overflow"))?;
+        let mut done: u64 = 0;
+        while done < take {
+            let n = usize::try_from((take - done).min(1 << 16))
+                .map_err(|_| NtfsError::Invalid("attribute list chunk"))?;
+            let at = abs
+                .checked_add(done)
+                .ok_or(NtfsError::Invalid("attribute list run overflow"))?;
+            let start = out.len();
+            out.resize(start + n, 0);
+            dev.read_at(at, &mut out[start..])?;
+            done += n as u64;
+        }
+        remaining -= take;
+    }
+    if remaining > 0 {
+        return Err(NtfsError::Invalid("attribute list runs short"));
+    }
+    Ok(out)
+}
+
+/// Validate an attribute-list reference to an extension record of `base_idx`.
+fn ref_ok(
+    table: &[Option<NtfsRecord>],
+    base_idx: usize,
+    entry: &NtfsAttrListEntry,
+) -> Option<usize> {
+    let idx = usize::try_from(entry.record_index).ok()?;
+    let rec = table.get(idx)?.as_ref()?;
+    if entry.seq != 0 && rec.seq != entry.seq {
+        return None;
+    }
+    if idx != base_idx && rec.base_index != base_idx as u64 {
+        return None;
+    }
+    Some(idx)
+}
+
+/// Resolve the unnamed `$DATA` for a base record, following its attribute
+/// list into extension records when the base record carries none. Corrupt,
+/// cyclic, or dangling lists fall back to the base record's own data.
+pub fn resolved_data(table: &[Option<NtfsRecord>], base_idx: usize) -> Option<&NtfsData> {
+    let base = table.get(base_idx)?.as_ref()?;
+    if let Some(data) = &base.data {
+        return Some(data);
+    }
+    let mut visited: HashSet<usize> = HashSet::new();
+    visited.insert(base_idx);
+    for entry in &base.attr_list {
+        if entry.attr_type != ATTR_DATA_TY || !entry.name.is_empty() {
+            continue;
+        }
+        let Some(eidx) = ref_ok(table, base_idx, entry) else {
+            continue;
+        };
+        if !visited.insert(eidx) {
+            continue;
+        }
+        if let Some(ext) = table[eidx].as_ref() {
+            if let Some(data) = &ext.data {
+                return Some(data);
+            }
+        }
+    }
+    None
+}
+
+fn resolved_file_names(
+    table: &[Option<NtfsRecord>],
+    base_idx: usize,
+) -> Option<&Vec<NtfsFileName>> {
+    let base = table.get(base_idx)?.as_ref()?;
+    if !base.file_names.is_empty() {
+        return Some(&base.file_names);
+    }
+    let mut visited: HashSet<usize> = HashSet::new();
+    visited.insert(base_idx);
+    for entry in &base.attr_list {
+        if entry.attr_type != ATTR_FILE_NAME_TY {
+            continue;
+        }
+        let Some(eidx) = ref_ok(table, base_idx, entry) else {
+            continue;
+        };
+        if !visited.insert(eidx) {
+            continue;
+        }
+        if let Some(ext) = table[eidx].as_ref() {
+            if !ext.file_names.is_empty() {
+                return Some(&ext.file_names);
+            }
+        }
+    }
+    None
 }
 
 fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
@@ -239,11 +402,15 @@ fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
         let Some(rec) = rec_opt.as_ref() else {
             continue;
         };
-        if rec.base_index != 0 || rec.is_dir || rec.file_names.is_empty() {
+        if rec.base_index != 0 || rec.is_dir {
             continue;
         }
+        let Some(names) = resolved_file_names(table, idx) else {
+            continue;
+        };
+        let data = resolved_data(table, idx);
         let mut by_parent: Vec<&NtfsFileName> = Vec::new();
-        for n in &rec.file_names {
+        for n in names {
             match by_parent
                 .iter_mut()
                 .find(|b| b.parent_index == n.parent_index)
@@ -263,10 +430,8 @@ fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
             if out.len() >= MAX_ENTRIES {
                 return out;
             }
-            let size = rec.data.as_ref().map(|d| d.real_size).unwrap_or(name.size);
-            let first_cluster = rec
-                .data
-                .as_ref()
+            let size = data.map(|d| d.real_size).unwrap_or(name.size);
+            let first_cluster = data
                 .and_then(|d| d.runs.iter().find_map(|r| r.lcn))
                 .and_then(|l| u32::try_from(l).ok())
                 .unwrap_or(0);
@@ -616,6 +781,179 @@ mod tests {
         let table = load_records(&dev, &bs).unwrap();
         assert!(table[6].is_none());
         assert!(locate_by_path(&table, "/LIVE.TXT").is_none());
+    }
+
+    fn attr_list_entry_bytes(typ: u32, record_index: u64, seq: u16) -> Vec<u8> {
+        let mut e = vec![0u8; 0x1A];
+        e[0..4].copy_from_slice(&typ.to_le_bytes());
+        e[4..6].copy_from_slice(&0x1Au16.to_le_bytes());
+        e[7] = 0x1A;
+        let record_ref = ((u64::from(seq)) << 48) | (record_index & 0xFFFF_FFFF_FFFF);
+        e[16..24].copy_from_slice(&record_ref.to_le_bytes());
+        e
+    }
+
+    /// Records 11 (base, EXT.TXT) + 12 (extension holding $DATA at LCN 202).
+    fn extension_image(deleted: bool) -> Vec<u8> {
+        let mut img = fixture_image();
+        let flag: u16 = if deleted { 0x00 } else { 0x01 };
+        let mut entries = attr_list_entry_bytes(0x30, 11, 1);
+        entries.extend_from_slice(&attr_list_entry_bytes(0x80, 12, 1));
+        let base = build_record(
+            flag,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "EXT.TXT", 1, 5)),
+                resident_attr(0x20, &entries),
+            ],
+        );
+        write_rec(&mut img, 11, &base);
+        let ext = build_record(
+            flag,
+            1,
+            11,
+            &[nonres_attr(0x80, 5, &[0x21, 0x01, 0xCA, 0x00])],
+        );
+        write_rec(&mut img, 12, &ext);
+        img[202 * 512..202 * 512 + 5].copy_from_slice(b"ext!!");
+        img
+    }
+
+    fn recover_resolved_path(img: &[u8], path: &str) -> (u64, Vec<u8>, bool) {
+        let dev = MemoryDevice::new(img.to_vec());
+        let bs = parse_boot_sector(&dev).unwrap();
+        let table = load_records(&dev, &bs).unwrap();
+        let idx = locate_by_path(&table, path).expect("path must locate");
+        let in_use = table[idx].as_ref().unwrap().in_use;
+        let mut out = Vec::new();
+        let n = if in_use {
+            crate::ntfs_recover::recover_live_resolved(&dev, &bs, &table, idx, &mut out).unwrap()
+        } else {
+            crate::ntfs_recover::recover_deleted_resolved(&dev, &bs, &table, idx, &mut out).unwrap()
+        };
+        (n, out, in_use)
+    }
+
+    #[test]
+    fn scan_extension_record_file_emits_once() {
+        let img = extension_image(false);
+        let dev = MemoryDevice::new(img);
+        let rows = scan(&dev).unwrap();
+        let ext_rows: Vec<_> = rows.iter().filter(|r| r.path == "/EXT.TXT").collect();
+        assert_eq!(ext_rows.len(), 1, "{rows:?}");
+        assert_eq!(ext_rows[0].size, 5);
+        assert_eq!(ext_rows[0].first_cluster, 202);
+        assert_eq!(ext_rows[0].confidence, Confidence::Live);
+    }
+
+    #[test]
+    fn recover_live_extension_file() {
+        let img = extension_image(false);
+        let (n, out, in_use) = recover_resolved_path(&img, "/EXT.TXT");
+        assert_eq!((n, out.as_slice(), in_use), (5, b"ext!!".as_slice(), true));
+    }
+
+    #[test]
+    fn recover_deleted_extension_file() {
+        let img = extension_image(true);
+        assert_eq!(
+            scan_confidence(&img, "/EXT.TXT"),
+            Confidence::BestEffortGuess
+        );
+        let (n, out, in_use) = recover_resolved_path(&img, "/EXT.TXT");
+        assert_eq!((n, out.as_slice(), in_use), (5, b"ext!!".as_slice(), false));
+    }
+
+    #[test]
+    fn corrupt_attribute_list_falls_back_to_base_only() {
+        let mut img = fixture_image();
+        let flag: u16 = 0x01;
+        // Data entry points out of bounds (99) and at itself (cycle).
+        let mut entries = attr_list_entry_bytes(0x80, 99, 1);
+        entries.extend_from_slice(&attr_list_entry_bytes(0x80, 11, 1));
+        let base = build_record(
+            flag,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "EXT.TXT", 1, 5)),
+                resident_attr(0x20, &entries),
+            ],
+        );
+        write_rec(&mut img, 11, &base);
+        let dev = MemoryDevice::new(img.clone());
+        let rows = scan(&dev).unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.path == "/EXT.TXT")
+            .expect("base row");
+        // Base-only fallback: no resolved data, size from $FILE_NAME.
+        assert_eq!(row.size, 5);
+        assert_eq!(row.first_cluster, 0);
+
+        let dev = MemoryDevice::new(img);
+        let bs = parse_boot_sector(&dev).unwrap();
+        let table = load_records(&dev, &bs).unwrap();
+        assert!(resolved_data(&table, 11).is_none());
+        let mut out = Vec::new();
+        assert!(
+            crate::ntfs_recover::recover_live_resolved(&dev, &bs, &table, 11, &mut out).is_err()
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn nonresident_attribute_list_resolves_extension_data() {
+        let mut img = fixture_image();
+        let flag: u16 = 0x01;
+        let mut entries = attr_list_entry_bytes(0x30, 11, 1);
+        entries.extend_from_slice(&attr_list_entry_bytes(0x80, 12, 1));
+        // Entries live in one cluster at LCN 210.
+        img[210 * 512..210 * 512 + entries.len()].copy_from_slice(&entries);
+        let base = build_record(
+            flag,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "EXT.TXT", 1, 5)),
+                nonres_attr(0x20, entries.len() as u64, &[0x21, 0x01, 0xD2, 0x00]),
+            ],
+        );
+        write_rec(&mut img, 11, &base);
+        let ext = build_record(
+            flag,
+            1,
+            11,
+            &[nonres_attr(0x80, 5, &[0x21, 0x01, 0xCA, 0x00])],
+        );
+        write_rec(&mut img, 12, &ext);
+        img[202 * 512..202 * 512 + 5].copy_from_slice(b"ext!!");
+
+        let (n, out, in_use) = recover_resolved_path(&img, "/EXT.TXT");
+        assert_eq!((n, out.as_slice(), in_use), (5, b"ext!!".as_slice(), true));
+    }
+
+    #[test]
+    fn extension_resident_data_recovers_inline() {
+        let mut img = fixture_image();
+        let flag: u16 = 0x01;
+        let entries = attr_list_entry_bytes(0x80, 12, 1);
+        let base = build_record(
+            flag,
+            1,
+            0,
+            &[
+                resident_attr(0x30, &file_name_content(5, 1, "EXT.TXT", 1, 5)),
+                resident_attr(0x20, &entries),
+            ],
+        );
+        write_rec(&mut img, 11, &base);
+        let ext = build_record(flag, 1, 11, &[resident_attr(0x80, b"inl!!")]);
+        write_rec(&mut img, 12, &ext);
+
+        let (n, out, in_use) = recover_resolved_path(&img, "/EXT.TXT");
+        assert_eq!((n, out.as_slice(), in_use), (5, b"inl!!".as_slice(), true));
     }
 
     #[test]

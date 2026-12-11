@@ -1,4 +1,4 @@
-# Status (milestone M3 in progress; FAT32 + exFAT recovery, NTFS detection/parsing/scan/recovery)
+# Status (milestone M4 in progress; FAT32 + exFAT + NTFS recovery incl. extension records)
 
 ## Verified (Linux ARM / Termux)
 - M1: FAT32 boot sector, directory entries, long file names (LFN), cluster chains, recursive scan
@@ -49,7 +49,14 @@
   `load_records`/`locate_by_path`; deleted NTFS (incl. resident) stays
   BestEffortGuess/unverified; engine image tests + CLI binary tests on the
   existing fixture (LIVE/GONE/CHILD + deleted-resident DEAD)
-- 170 engine + 25 ports + 6 engine E2E + 12 CLI unit + 8 CLI binary tests (221 total),
+- M4 Step 1: NTFS extension records + `$ATTRIBUTE_LIST` (0x20) — parser captures
+  resident/non-resident attribute lists (entry-capped, bounds-checked); scan resolves
+  $FILE_NAME/$DATA across extension records (visited-set cycle guard, seq/in-table
+  checks, emit-once at the base record, corrupt-list base-only fallback); recovery
+  extracts extension-located $DATA (resident inline + runlists) through the same
+  pre-validation-before-write core; deleted extension files stay
+  BestEffortGuess/unverified; engine + CLI binary tests on extension fixtures
+- 183 engine + 25 ports + 6 engine E2E + 12 CLI unit + 10 CLI binary tests (236 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
 - `cargo check --workspace --target x86_64-pc-windows-msvc` passes (compile-only; no Windows hardware execution)
@@ -63,7 +70,7 @@
 ## NOT verified / not done
 - Anything on Windows hardware or physical devices (no Windows build executed locally,
   no physical device access); cross-target check attempted separately if toolchain allows
-- NTFS: no `$ATTRIBUTE_LIST`/extension records, named $DATA streams, or index
+- NTFS: no named $DATA streams or index
   ($I30) directory recovery; compressed/encrypted $DATA is not decoded (skipped
   at parse; recovery reports unsupported); `ScanResult.first_cluster` is u32
   (LCNs ≥ 2^32 show truncated in scan output — NTFS recovery uses the MFT

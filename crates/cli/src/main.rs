@@ -9,7 +9,7 @@ use mdrs_engine::fat32_scan::{scan, Confidence};
 use mdrs_engine::fs_detect::{detect_filesystem, FilesystemKind};
 use mdrs_engine::ntfs::{parse_boot_sector as parse_ntfs_boot_sector, NtfsBootSector};
 use mdrs_engine::ntfs_recover::{
-    recover_deleted as ntfs_recover_deleted, recover_live as ntfs_recover_live,
+    recover_deleted_resolved as ntfs_recover_deleted, recover_live_resolved as ntfs_recover_live,
 };
 use mdrs_engine::ntfs_scan::scan as ntfs_scan;
 use mdrs_engine::ntfs_scan::{
@@ -222,13 +222,10 @@ fn ntfs_recover(
     let table = ntfs_load_records(dev, bs).map_err(|e| format!("scan failed: {e}"))?;
     let idx = ntfs_locate_by_path(&table, path)
         .ok_or_else(|| "path not found in scan (use the exact path from scan)".to_string())?;
-    let record = table[idx]
-        .as_ref()
-        .ok_or_else(|| "record not found in scan (use the exact path from scan)".to_string())?;
     let res = if deleted {
-        ntfs_recover_deleted(dev, bs, record, out)
+        ntfs_recover_deleted(dev, bs, &table, idx, out)
     } else {
-        ntfs_recover_live(dev, bs, record, out)
+        ntfs_recover_live(dev, bs, &table, idx, out)
     };
     res.map_err(|e| e.to_string())
 }

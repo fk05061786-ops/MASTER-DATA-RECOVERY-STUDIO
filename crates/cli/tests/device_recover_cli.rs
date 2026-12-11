@@ -319,6 +319,16 @@ fn ntfs_write_rec(img: &mut [u8], idx: usize, rec: &[u8]) {
     img[off..off + NTFS_REC].copy_from_slice(rec);
 }
 
+fn ntfs_attr_list_entry(typ: u32, record_index: u64, seq: u16) -> Vec<u8> {
+    let mut e = vec![0u8; 0x1A];
+    e[0..4].copy_from_slice(&typ.to_le_bytes());
+    e[4..6].copy_from_slice(&0x1Au16.to_le_bytes());
+    e[7] = 0x1A;
+    let record_ref = ((u64::from(seq)) << 48) | (record_index & 0xFFFF_FFFF_FFFF);
+    e[16..24].copy_from_slice(&record_ref.to_le_bytes());
+    e
+}
+
 fn ntfs_image_with_files() -> Vec<u8> {
     let mut img = vec![0u8; 256 * 512];
     img[3..11].copy_from_slice(b"NTFS    ");
@@ -398,8 +408,52 @@ fn ntfs_image_with_files() -> Vec<u8> {
     );
     ntfs_write_rec(&mut img, 9, &r9);
 
+    // Records 11+12: EXT.TXT live, $DATA in extension record 12 at LCN 202.
+    let mut entries = ntfs_attr_list_entry(0x30, 11, 1);
+    entries.extend_from_slice(&ntfs_attr_list_entry(0x80, 12, 1));
+    let r11 = ntfs_build_record(
+        0x01,
+        1,
+        0,
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(5, 1, "EXT.TXT", 1, 5)),
+            ntfs_resident_attr(0x20, &entries),
+        ],
+    );
+    ntfs_write_rec(&mut img, 11, &r11);
+    let r12 = ntfs_build_record(
+        0x01,
+        1,
+        11,
+        &[ntfs_nonres_attr(0x80, 5, &[0x21, 0x01, 0xCA, 0x00])],
+    );
+    ntfs_write_rec(&mut img, 12, &r12);
+
+    // Records 13+14: EXTDEL.TXT deleted, $DATA in extension record 14 at LCN 203.
+    let mut entries = ntfs_attr_list_entry(0x30, 13, 1);
+    entries.extend_from_slice(&ntfs_attr_list_entry(0x80, 14, 1));
+    let r13 = ntfs_build_record(
+        0x00,
+        1,
+        0,
+        &[
+            ntfs_resident_attr(0x30, &ntfs_file_name_content(5, 1, "EXTDEL.TXT", 1, 5)),
+            ntfs_resident_attr(0x20, &entries),
+        ],
+    );
+    ntfs_write_rec(&mut img, 13, &r13);
+    let r14 = ntfs_build_record(
+        0x00,
+        1,
+        13,
+        &[ntfs_nonres_attr(0x80, 5, &[0x21, 0x01, 0xCB, 0x00])],
+    );
+    ntfs_write_rec(&mut img, 14, &r14);
+
     img[200 * 512..200 * 512 + 5].copy_from_slice(b"hello");
     img[201 * 512..201 * 512 + 5].copy_from_slice(b"gone!");
+    img[202 * 512..202 * 512 + 5].copy_from_slice(b"ext!!");
+    img[203 * 512..203 * 512 + 5].copy_from_slice(b"exdel");
 
     img
 }
@@ -490,6 +544,61 @@ fn recover_ntfs_resident_file_writes_bytes() {
     assert!(stdout.contains("wrote 4 bytes"), "{stdout}");
     assert!(!stdout.contains("NOT verified"), "{stdout}");
     assert_eq!(std::fs::read(&out).unwrap(), b"kid!");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn recover_ntfs_extension_file_writes_bytes() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-ext-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-ext-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let o = Command::new(bin())
+        .args([
+            "recover",
+            img.to_str().unwrap(),
+            "/EXT.TXT",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cli");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("wrote 5 bytes"), "{stdout}");
+    assert!(!stdout.contains("NOT verified"), "{stdout}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"ext!!");
+
+    std::fs::remove_file(&img).ok();
+    std::fs::remove_file(&out).ok();
+}
+
+#[test]
+fn recover_ntfs_deleted_extension_file_marks_unverified() {
+    let img = std::env::temp_dir().join(format!("mdrs-ntfs-extdel-{}.img", std::process::id()));
+    let out = std::env::temp_dir().join(format!("mdrs-ntfs-extdel-{}.bin", std::process::id()));
+    std::fs::write(&img, ntfs_image_with_files()).unwrap();
+    let _ = std::fs::remove_file(&out);
+
+    let o = Command::new(bin())
+        .args([
+            "recover",
+            img.to_str().unwrap(),
+            "/EXTDEL.TXT",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run cli");
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("wrote 5 bytes"), "{stdout}");
+    assert!(stdout.contains("NOT verified"), "{stdout}");
+    assert!(stdout.contains("NTFS"), "{stdout}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"exdel");
 
     std::fs::remove_file(&img).ok();
     std::fs::remove_file(&out).ok();

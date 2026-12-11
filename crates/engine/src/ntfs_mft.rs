@@ -6,12 +6,15 @@
 
 use super::ntfs::{le16, le32, le64, NtfsError};
 
+const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
 /// Hard cap on attributes per record to bound corrupt-record work.
 const MAX_ATTRIBUTES: usize = 64;
 /// Hard cap on data runs to bound corrupt-record work.
 const MAX_DATA_RUNS: usize = 4096;
+/// Hard cap on attribute-list entries to bound corrupt-record work.
+const MAX_ATTR_LIST_ENTRIES: usize = 256;
 /// Attribute-header flag bits (offset +0x0C) whose $DATA cannot be read as plain
 /// bytes: any compression format (low byte) or encryption. Sparse (0x8000) is
 /// fine — its holes are ordinary `lcn: None` runs.
@@ -43,6 +46,17 @@ pub struct NtfsRun {
     pub len_clusters: u64,
 }
 
+/// One `$ATTRIBUTE_LIST` entry: where an attribute actually lives.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NtfsAttrListEntry {
+    pub attr_type: u32,
+    pub lowest_vcn: i64,
+    pub record_index: u64,
+    pub seq: u16,
+    pub attr_id: u16,
+    pub name: String,
+}
+
 /// A parsed MFT record.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NtfsRecord {
@@ -52,6 +66,11 @@ pub struct NtfsRecord {
     pub base_index: u64,
     pub file_names: Vec<NtfsFileName>,
     pub data: Option<NtfsData>,
+    /// Resident-parsed `$ATTRIBUTE_LIST` entries; empty when absent (a
+    /// non-resident list is materialized by the scanner in `attr_list_data`).
+    pub attr_list: Vec<NtfsAttrListEntry>,
+    /// Non-resident `$ATTRIBUTE_LIST` runs/size, materialized at scan time.
+    pub attr_list_data: Option<NtfsData>,
 }
 
 /// Read little-endian unsigned integer from `buf` at `pos`, up to 8 bytes.
@@ -123,6 +142,8 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
     let mut pos = attr_off;
     let mut file_names = Vec::new();
     let mut data: Option<NtfsData> = None;
+    let mut attr_list: Vec<NtfsAttrListEntry> = Vec::new();
+    let mut attr_list_data: Option<NtfsData> = None;
     let mut n = 0usize;
     while pos + 4 <= end {
         if n >= MAX_ATTRIBUTES {
@@ -147,7 +168,44 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
         let name_len = b[pos + 9];
         let attr_flags = le16(&b, pos + 0x0C);
 
-        if typ == ATTR_FILE_NAME && non_res == 0 {
+        if typ == ATTR_ATTRIBUTE_LIST
+            && attr_flags & ATTR_FLAG_UNSUPPORTED_MASK == 0
+            && attr_list.is_empty()
+            && attr_list_data.is_none()
+        {
+            if non_res == 0 {
+                if attr_len < 0x18 {
+                    return Err(NtfsError::Invalid("attribute list too short"));
+                }
+                let content_off = usize::from(le16(&b, pos + 0x14));
+                let content_len = le32(&b, pos + 0x10) as usize;
+                if content_off < 0x18
+                    || content_off
+                        .checked_add(content_len)
+                        .is_none_or(|c| c > attr_len)
+                {
+                    return Err(NtfsError::Invalid("attribute list bounds"));
+                }
+                let content = &b[pos + content_off..pos + content_off + content_len];
+                attr_list = parse_attr_list_entries(content)?;
+            } else if non_res == 1 {
+                if attr_len < 0x40 {
+                    return Err(NtfsError::Invalid("attribute list too short"));
+                }
+                let runs_off = usize::from(le16(&b, pos + 0x20));
+                if runs_off < 0x40 || runs_off > attr_len {
+                    return Err(NtfsError::Invalid("attribute list run offset"));
+                }
+                let real_size = le64(&b, pos + 0x30);
+                let runs = parse_runs(&b[pos + runs_off..pos + attr_len])?;
+                attr_list_data = Some(NtfsData {
+                    real_size,
+                    runs,
+                    resident: None,
+                });
+            }
+            // Other non-residency markers: skip.
+        } else if typ == ATTR_FILE_NAME && non_res == 0 {
             // Resident $FILE_NAME: header 0x18 bytes with content at +0x14/+0x10.
             if attr_len < 0x18 {
                 return Err(NtfsError::Invalid("file name attribute too short"));
@@ -214,7 +272,64 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
         base_index,
         file_names,
         data,
+        attr_list,
+        attr_list_data,
     })
+}
+
+/// Parse `$ATTRIBUTE_LIST` entries (26-byte header each, name at name_off).
+pub fn parse_attr_list_entries(buf: &[u8]) -> Result<Vec<NtfsAttrListEntry>, NtfsError> {
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        if entries.len() >= MAX_ATTR_LIST_ENTRIES {
+            break;
+        }
+        if pos + 0x1A > buf.len() {
+            return Err(NtfsError::Invalid("attribute list entry truncated"));
+        }
+        let attr_type = le32(buf, pos);
+        let entry_len = usize::from(le16(buf, pos + 4));
+        if entry_len < 0x1A || pos.checked_add(entry_len).is_none_or(|e| e > buf.len()) {
+            return Err(NtfsError::Invalid("attribute list entry length"));
+        }
+        let name_len = usize::from(buf[pos + 6]);
+        let name_off = usize::from(buf[pos + 7]);
+        let mut name = String::new();
+        if name_len > 0 {
+            let name_bytes = name_len * 2;
+            if name_off < 0x1A
+                || name_off
+                    .checked_add(name_bytes)
+                    .is_none_or(|e| e > entry_len)
+            {
+                return Err(NtfsError::Invalid("attribute list name bounds"));
+            }
+            let units: Vec<u16> = (0..name_len)
+                .map(|i| {
+                    u16::from_le_bytes([
+                        buf[pos + name_off + i * 2],
+                        buf[pos + name_off + i * 2 + 1],
+                    ])
+                })
+                .take_while(|&u| u != 0)
+                .collect();
+            name = char::decode_utf16(units.iter().copied())
+                .map(|r| clean_char(r.unwrap_or('\u{FFFD}')))
+                .collect();
+        }
+        let record_ref = le64(buf, pos + 16);
+        entries.push(NtfsAttrListEntry {
+            attr_type,
+            lowest_vcn: le64(buf, pos + 8) as i64,
+            record_index: record_ref & 0x0000_FFFF_FFFF_FFFF,
+            seq: (record_ref >> 48) as u16,
+            attr_id: le16(buf, pos + 24),
+            name,
+        });
+        pos += entry_len;
+    }
+    Ok(entries)
 }
 
 /// Parse a resident `$FILE_NAME` attribute body (≥ 0x42 bytes).
@@ -492,6 +607,87 @@ mod tests {
             }]
         );
         assert!(d.resident.is_none());
+    }
+
+    /// One `$ATTRIBUTE_LIST` entry: 26-byte header + UTF-16 name.
+    fn attr_list_entry(typ: u32, record_index: u64, seq: u16, name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let len = 0x1A + units.len() * 2;
+        let mut e = vec![0u8; len];
+        e[0..4].copy_from_slice(&typ.to_le_bytes());
+        e[4..6].copy_from_slice(&(len as u16).to_le_bytes());
+        e[6] = units.len() as u8;
+        e[7] = 0x1A;
+        let record_ref = ((u64::from(seq)) << 48) | (record_index & 0xFFFF_FFFF_FFFF);
+        e[16..24].copy_from_slice(&record_ref.to_le_bytes());
+        e[24..26].copy_from_slice(&7u16.to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            e[0x1A + i * 2..0x1C + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        e
+    }
+
+    #[test]
+    fn parses_resident_attribute_list() {
+        let mut list = attr_list_entry(ATTR_FILE_NAME, 6, 1, "");
+        list.extend_from_slice(&attr_list_entry(ATTR_DATA, 9, 2, ""));
+        let body = build_record(0x01, 1, 0, &[resident_attr(ATTR_ATTRIBUTE_LIST, &list)]);
+        let rec = parse(&body).unwrap();
+        assert_eq!(rec.attr_list.len(), 2);
+        assert_eq!(rec.attr_list[0].attr_type, ATTR_FILE_NAME);
+        assert_eq!(rec.attr_list[0].record_index, 6);
+        assert_eq!(rec.attr_list[0].seq, 1);
+        assert_eq!(rec.attr_list[0].attr_id, 7);
+        assert_eq!(rec.attr_list[1].attr_type, ATTR_DATA);
+        assert_eq!(rec.attr_list[1].record_index, 9);
+        assert_eq!(rec.attr_list[1].seq, 2);
+        assert!(rec.attr_list[1].name.is_empty());
+        assert!(rec.attr_list_data.is_none());
+    }
+
+    #[test]
+    fn parses_nonresident_attribute_list_runs() {
+        let a = nonres_attr(ATTR_ATTRIBUTE_LIST, 26, &[0x21, 0x01, 0xC8, 0x00]);
+        let body = build_record(0x01, 1, 0, &[a]);
+        let rec = parse(&body).unwrap();
+        assert!(rec.attr_list.is_empty());
+        let d = rec.attr_list_data.expect("nonresident list stored");
+        assert_eq!(d.real_size, 26);
+        assert_eq!(
+            d.runs,
+            vec![NtfsRun {
+                lcn: Some(200),
+                len_clusters: 1
+            }]
+        );
+        assert!(d.resident.is_none());
+    }
+
+    #[test]
+    fn garbage_attribute_list_never_panics() {
+        let mut state: u32 = 0x2545_F491;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..500 {
+            let len = (next() % 300) as usize;
+            let buf: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let _ = parse_attr_list_entries(&buf);
+            // Also through the record parser as a resident 0x20 attribute.
+            let body = build_record(0x01, 1, 0, &[resident_attr(ATTR_ATTRIBUTE_LIST, &buf)]);
+            let _ = parse(&body);
+        }
+    }
+
+    #[test]
+    fn truncated_attribute_list_entry_is_error() {
+        let mut e = attr_list_entry(ATTR_DATA, 9, 1, "");
+        e.truncate(10);
+        let body = build_record(0x01, 1, 0, &[resident_attr(ATTR_ATTRIBUTE_LIST, &e)]);
+        assert!(parse(&body).is_err());
     }
 
     #[test]

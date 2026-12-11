@@ -6,10 +6,10 @@ Safety rules: sources are opened read-only; recovery output must be a
 separate, non-existing file; recovered deleted files are never claimed verified.
 
 `recover` also works on NTFS volumes (live and deleted files, resident and
-non-resident data). Deleted NTFS files reuse their retained runlist and are
+non-resident data, including $DATA located in extension records via
+`$ATTRIBUTE_LIST`). Deleted NTFS files reuse their retained runlist and are
 always reported best-effort/unverified — never treat them as verified.
-Compressed/encrypted data, named streams, `$ATTRIBUTE_LIST` and index roots
-are not supported.
+Compressed/encrypted data, named streams and index roots are not supported.
 
 Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names,
 filesystem detection, exFAT boot sector + directory entries + FAT chain walk + directory scan
