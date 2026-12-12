@@ -574,7 +574,7 @@ mod tests {
 
     #[test]
     fn conflict_refuses_output_equal_to_source_image() {
-        let dir = std::env::temp_dir();
+        let dir = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let src = dir.join("mdrs-conflict-src.img");
         std::fs::write(&src, b"x").unwrap();
         let src = std::fs::canonicalize(&src).unwrap();
@@ -614,8 +614,8 @@ mod tests {
         };
         let srcs = selection_sources(&sel, "sda1");
         assert_eq!(srcs.len(), 2);
-        assert!(srcs[0].ends_with("sda"));
-        assert!(srcs[1].ends_with("sda1"));
+        assert!(srcs[0].to_string_lossy().ends_with("sda"));
+        assert!(srcs[1].to_string_lossy().ends_with("sda1"));
     }
 
     fn exfat_image() -> Vec<u8> {
