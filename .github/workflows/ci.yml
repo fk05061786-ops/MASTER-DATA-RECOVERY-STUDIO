@@ -33,3 +33,9 @@ jobs:
       # compile-check only).
       - run: cargo test --workspace
       - run: cargo build --workspace --target x86_64-pc-windows-msvc
+      - run: cargo build --release -p mdrs-cli --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mdrs-cli-windows-x64
+          path: target/x86_64-pc-windows-msvc/release/mdrs-cli.exe
+          if-no-files-found: error
