@@ -19,7 +19,9 @@ only claimed after size + SHA-256 verification of the good ranges.
 hits by offset; carved output is signature-based and always unverified (false
 positives and truncated fragmented files are possible). exFAT `scan` verifies
 up-case name hashes when a valid up-case table is present (mismatches list
-best-effort, never Live).
+best-effort, never Live). Scan sessions (`--save-session`/`--load-session`)
+skip rescanning when the source identity matches, and `--report` writes a
+per-file recovery report (size, SHA-256 of output, unverified labels).
 
 Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names,
 filesystem detection, exFAT boot sector + directory entries + FAT chain walk + directory scan
@@ -33,8 +35,11 @@ filesystem detection, exFAT boot sector + directory entries + FAT chain walk + d
     cargo run -p mdrs-cli -- detect <image>
     cargo run -p mdrs-cli -- scan <image>
     cargo run -p mdrs-cli -- scan --device <id-from-list>
+    cargo run -p mdrs-cli -- scan <image> --save-session <file>
+    cargo run -p mdrs-cli -- scan <image> --load-session <file>
     cargo run -p mdrs-cli -- recover <image> <path-from-scan> <output-file>
     cargo run -p mdrs-cli -- recover --device <id-from-list> <path-from-scan> <output-file>
+    cargo run -p mdrs-cli -- recover <image> <path-from-scan> <output-file> --load-session <file> --report <file>
     cargo run -p mdrs-cli -- carve <image>
     cargo run -p mdrs-cli -- carve <image> <offset-from-list> <output-file>
     cargo run -p mdrs-cli -- carve --device <id-from-list> <offset-from-list> <output-file>

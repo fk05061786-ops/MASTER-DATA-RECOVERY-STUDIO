@@ -89,7 +89,15 @@
   reported only after output size and SHA-256 of all good ranges verify against
   the source; CLI `image <source> <output.img> [--map <file>]` (file or
   `--device`) prints totals, bad-sector count and a COMPLETE verdict
-- 226 engine + 25 ports + 6 engine E2E + 5 fuzz corpus + 12 CLI unit + 24 CLI binary tests (298 total),
+- M6 Step 2: scan sessions + recovery reports — versioned plain-text sessions
+  (source size + SHA-256 of first 1 MiB identity, capped/validated on load,
+  atomic save) for FAT32/exFAT/NTFS/carve entries; `scan --save-session` /
+  `--load-session` (image + `--device`, source-mismatch refused without
+  rescanning); `recover --load-session` extracts from session entries
+  (incl. carved offsets) and `--report` appends a sanitized per-file report
+  (source/output paths, size, output SHA-256, LIVE / BEST-EFFORT UNVERIFIED /
+  CARVED UNVERIFIED label, error) on success and failure alike
+- 236 engine + 25 ports + 6 engine E2E + 5 fuzz corpus + 12 CLI unit + 31 CLI binary tests (315 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
 - `cargo check --workspace --target x86_64-pc-windows-msvc` passes locally

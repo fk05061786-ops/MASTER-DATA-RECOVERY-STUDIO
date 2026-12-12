@@ -13,4 +13,6 @@ pub mod ntfs;
 pub mod ntfs_mft;
 pub mod ntfs_recover;
 pub mod ntfs_scan;
+pub mod report;
 pub mod scan_types;
+pub mod session;

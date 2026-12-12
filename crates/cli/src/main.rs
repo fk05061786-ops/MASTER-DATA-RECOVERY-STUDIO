@@ -20,7 +20,11 @@ use mdrs_engine::ntfs_scan::scan as ntfs_scan;
 use mdrs_engine::ntfs_scan::{
     load_records as ntfs_load_records, locate_stream_path as ntfs_locate_stream_path,
 };
+use mdrs_engine::report::{append_report, confidence_label, sha256_of_file, ReportEntry};
 use mdrs_engine::scan_types::ScanResult;
+use mdrs_engine::session::{
+    load_session, save_session, session_from_scan, verify_source, Session, SessionEntry, SessionFs,
+};
 use mdrs_ports::discovery::{self, DeviceSelection};
 use mdrs_ports::{FileDevice, ReadOnlyDevice};
 use std::ffi::OsStr;
@@ -167,20 +171,117 @@ fn do_detect(image: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[derive(Clone, Copy)]
+enum ScanSessionMode<'a> {
+    None,
+    Save(&'a str),
+    Load(&'a str),
+}
+
+fn session_fs_kind(dev: &dyn ReadOnlyDevice) -> Option<SessionFs> {
+    let mut b = [0u8; 512];
+    dev.read_at(0, &mut b).ok()?;
+    match detect_filesystem(&b) {
+        FilesystemKind::Fat32 => Some(SessionFs::Fat32),
+        FilesystemKind::ExFat => Some(SessionFs::ExFat),
+        FilesystemKind::Ntfs => Some(SessionFs::Ntfs),
+        FilesystemKind::Unknown => None,
+    }
+}
+
+fn check_not_source(sources: &[PathBuf], path: &str, kind: &str) -> Result<(), String> {
+    let (dir, name) = output_dest(path)?;
+    ensure_no_conflict(sources, &dir, &name, kind)
+}
+
+fn scan_with_session(
+    dev: &dyn ReadOnlyDevice,
+    sources: &[PathBuf],
+    kind: &str,
+    mode: ScanSessionMode,
+) -> ExitCode {
+    match mode {
+        ScanSessionMode::None => scan_and_print(dev),
+        ScanSessionMode::Save(path) => {
+            if let Err(e) = check_not_source(sources, path, kind) {
+                return fail(&e);
+            }
+            let list = match scan_results(dev) {
+                Ok(l) => l,
+                Err(e) => return fail(&e),
+            };
+            let Some(fs) = session_fs_kind(dev) else {
+                return fail("unknown filesystem (run detect on the image)");
+            };
+            let session = match session_from_scan(dev, fs, &list) {
+                Ok(s) => s,
+                Err(e) => return fail(&format!("session failed: {e}")),
+            };
+            if let Err(e) = save_session(Path::new(path), &session) {
+                return fail(&format!("cannot save session: {e}"));
+            }
+            let code = print_scan(&list);
+            println!("saved session: {} entries to {path}", list.len());
+            code
+        }
+        ScanSessionMode::Load(path) => {
+            if let Err(e) = check_not_source(sources, path, kind) {
+                return fail(&e);
+            }
+            let session = match load_session(Path::new(path)) {
+                Ok(s) => s,
+                Err(e) => return fail(&format!("cannot load session: {e}")),
+            };
+            if let Err(e) = verify_source(dev, &session) {
+                return fail(&format!("session refused: {e}"));
+            }
+            let list: Vec<ScanResult> = session
+                .entries
+                .iter()
+                .map(|e: &SessionEntry| ScanResult {
+                    path: e.path.clone(),
+                    size: e.size,
+                    first_cluster: e.first_cluster,
+                    is_deleted: e.is_deleted,
+                    confidence: e.confidence,
+                })
+                .collect();
+            let code = print_scan(&list);
+            println!(
+                "loaded session: {} entries (source verified, scan skipped)",
+                list.len()
+            );
+            code
+        }
+    }
+}
+
 fn do_scan(image: &str) -> ExitCode {
+    do_scan_mode(image, ScanSessionMode::None)
+}
+
+fn do_scan_mode(image: &str, mode: ScanSessionMode) -> ExitCode {
     let dev = match FileDevice::open(Path::new(image)) {
         Ok(d) => d,
         Err(e) => return fail(&format!("cannot open image: {e}")),
     };
-    scan_and_print(&dev)
+    let sources = match std::fs::canonicalize(image) {
+        Ok(p) => vec![p],
+        Err(_) => Vec::new(),
+    };
+    scan_with_session(&dev, &sources, "image", mode)
 }
 
 fn do_scan_device(id: &str) -> ExitCode {
-    let (dev, _) = match open_device_raw(id) {
+    do_scan_device_mode(id, ScanSessionMode::None)
+}
+
+fn do_scan_device_mode(id: &str, mode: ScanSessionMode) -> ExitCode {
+    let (dev, sources) = match open_device_raw(id) {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    scan_and_print(dev.as_ref())
+    scan_with_session(dev.as_ref(), &sources, "device", mode)
 }
 
 fn output_dest(out_path: &str) -> Result<(PathBuf, std::ffi::OsString), String> {
@@ -242,6 +343,14 @@ fn ntfs_recover(
     res.map_err(|e| e.to_string())
 }
 
+fn scan_for_target(dev: &dyn ReadOnlyDevice, target: &Target) -> Result<Vec<ScanResult>, String> {
+    match target {
+        Target::Fat32(bs) => scan(dev, bs).map_err(|e| format!("scan failed: {e}")),
+        Target::ExFat(bs) => exfat_scan(dev, bs).map_err(|e| format!("scan failed: {e}")),
+        Target::Ntfs(_) => ntfs_scan(dev).map_err(|e| format!("scan failed: {e}")),
+    }
+}
+
 fn recover_entry(
     dev: &dyn ReadOnlyDevice,
     target: &Target,
@@ -250,11 +359,19 @@ fn recover_entry(
     out_name: &OsStr,
     out_display: &str,
 ) -> Result<(), String> {
-    let list = match target {
-        Target::Fat32(bs) => scan(dev, bs).map_err(|e| format!("scan failed: {e}")),
-        Target::ExFat(bs) => exfat_scan(dev, bs).map_err(|e| format!("scan failed: {e}")),
-        Target::Ntfs(_) => ntfs_scan(dev).map_err(|e| format!("scan failed: {e}")),
-    }?;
+    let list = scan_for_target(dev, target)?;
+    recover_with_list(dev, target, path, out_dir, out_name, out_display, &list)
+}
+
+fn recover_with_list(
+    dev: &dyn ReadOnlyDevice,
+    target: &Target,
+    path: &str,
+    out_dir: &Path,
+    out_name: &OsStr,
+    out_display: &str,
+    list: &[ScanResult],
+) -> Result<(), String> {
     let entry = list
         .iter()
         .find(|r| r.path == path)
@@ -423,44 +540,249 @@ fn do_carve_extract_device(id: &str, offset_s: &str, out_path: &str) -> ExitCode
     }
 }
 
-fn do_recover(image: &str, path: &str, out_path: &str) -> ExitCode {
-    let src = match std::fs::canonicalize(image) {
-        Ok(p) => p,
-        Err(e) => return fail(&format!("cannot resolve image: {e}")),
+struct RecoverFlags {
+    session: Option<String>,
+    report: Option<String>,
+}
+
+fn parse_recover_flags(rest: &[String]) -> Result<RecoverFlags, String> {
+    let mut flags = RecoverFlags {
+        session: None,
+        report: None,
     };
+    let mut i = 0;
+    while i < rest.len() {
+        let flag = rest[i].as_str();
+        let value = rest
+            .get(i + 1)
+            .ok_or_else(|| format!("missing value for {flag}"))?;
+        match flag {
+            "--load-session" if flags.session.is_none() => flags.session = Some(value.clone()),
+            "--report" if flags.report.is_none() => flags.report = Some(value.clone()),
+            _ => return Err(format!("unknown recover flag: {flag}")),
+        }
+        i += 2;
+    }
+    Ok(flags)
+}
+
+fn session_entry_result(
+    dev: &dyn ReadOnlyDevice,
+    target: &Target,
+    session: &Session,
+    path: &str,
+    out_dir: &Path,
+    out_name: &OsStr,
+    out_display: &str,
+) -> Result<(), String> {
+    let entry = session
+        .entries
+        .iter()
+        .find(|e| e.path == path)
+        .ok_or_else(|| "path not found in scan (use the exact path from scan)".to_string())?;
+    if entry.fs == SessionFs::Carve {
+        let kind = entry
+            .carve_kind
+            .ok_or_else(|| "session carve entry missing kind".to_string())?;
+        let hit = mdrs_engine::carve::CarveResult {
+            offset: entry.carve_offset,
+            size: entry.size,
+            kind,
+        };
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(out_dir.join(out_name))
+            .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
+        let n = extract_carve(dev, &hit, &mut f).map_err(|e| format!("recover failed: {e}"))?;
+        if n != entry.size {
+            return Err(format!("size mismatch: wrote {n}, expected {}", entry.size));
+        }
+        println!("wrote {n} bytes to {out_display}");
+        println!(
+            "NOTE: carved file, signature-based recovery, NOT verified. Check the content yourself."
+        );
+        return Ok(());
+    }
+    let fs_matches = matches!(
+        (entry.fs, target),
+        (SessionFs::Fat32, Target::Fat32(_))
+            | (SessionFs::ExFat, Target::ExFat(_))
+            | (SessionFs::Ntfs, Target::Ntfs(_))
+    );
+    if !fs_matches {
+        return Err("session entry filesystem does not match source".to_string());
+    }
+    let sr = ScanResult {
+        path: entry.path.clone(),
+        size: entry.size,
+        first_cluster: entry.first_cluster,
+        is_deleted: entry.is_deleted,
+        confidence: entry.confidence,
+    };
+    recover_with_list(dev, target, path, out_dir, out_name, out_display, &[sr])
+}
+
+fn write_report_for(
+    report_path: &str,
+    source_path: &str,
+    confidence: Confidence,
+    out_file: &Path,
+    error: Option<String>,
+) -> Result<(), String> {
+    let (size, sha256) = if out_file.exists() {
+        let size = std::fs::metadata(out_file).map(|m| m.len()).unwrap_or(0);
+        let sha = sha256_of_file(out_file).map_err(|e| format!("report failed: {e}"))?;
+        (size, sha)
+    } else {
+        (0, String::new())
+    };
+    append_report(
+        Path::new(report_path),
+        &ReportEntry {
+            source_path: source_path.to_string(),
+            output_path: out_file.display().to_string(),
+            size,
+            sha256,
+            label: confidence_label(confidence),
+            error,
+        },
+    )
+    .map_err(|e| format!("report failed: {e}"))
+}
+
+fn recover_flow(
+    dev: &dyn ReadOnlyDevice,
+    target: &Target,
+    path: &str,
+    out_path: &str,
+    sources: &[PathBuf],
+    kind: &str,
+    flags: RecoverFlags,
+) -> ExitCode {
     let (out_dir, out_name) = match output_dest(out_path) {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    if let Err(e) = ensure_no_conflict(std::slice::from_ref(&src), &out_dir, &out_name, "image") {
+    if let Err(e) = ensure_no_conflict(sources, &out_dir, &out_name, kind) {
+        return fail(&e);
+    }
+    let session = match &flags.session {
+        Some(session_path) => {
+            if let Err(e) = check_not_source(sources, session_path, kind) {
+                return fail(&e);
+            }
+            let loaded = match load_session(Path::new(session_path)) {
+                Ok(s) => s,
+                Err(e) => return fail(&format!("cannot load session: {e}")),
+            };
+            if let Err(e) = verify_source(dev, &loaded) {
+                return fail(&format!("session refused: {e}"));
+            }
+            Some(loaded)
+        }
+        None => None,
+    };
+    if let Some(report_path) = &flags.report {
+        if let Err(e) = check_not_source(sources, report_path, kind) {
+            return fail(&e);
+        }
+        if let Ok((rdir, rname)) = output_dest(report_path) {
+            if rdir.join(&rname) == out_dir.join(&out_name) {
+                return fail("report file must differ from the recovery output");
+            }
+        }
+    }
+
+    // Determine the entry (for dispatch + report) and run the recovery.
+    let result: Result<(), String> = match &session {
+        Some(sess) => session_entry_result(dev, target, sess, path, &out_dir, &out_name, out_path),
+        None => recover_entry(dev, target, path, &out_dir, &out_name, out_path),
+    };
+    // Confidence for the report: session/scan entry when found.
+    let confidence = match &session {
+        Some(sess) => sess
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.confidence)
+            .unwrap_or(Confidence::BestEffortGuess),
+        None => scan_for_target(dev, target)
+            .ok()
+            .and_then(|list| list.iter().find(|r| r.path == path).map(|r| r.confidence))
+            .unwrap_or(Confidence::BestEffortGuess),
+    };
+    if let Some(report_path) = &flags.report {
+        let report_err = match &result {
+            Ok(()) => None,
+            Err(e) => Some(e.clone()),
+        };
+        if let Err(e) = write_report_for(
+            report_path,
+            path,
+            confidence,
+            &out_dir.join(&out_name),
+            report_err,
+        ) {
+            return fail(&e);
+        }
+    }
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e),
+    }
+}
+
+fn do_recover(image: &str, path: &str, out_path: &str, rest: &[String]) -> ExitCode {
+    let flags = match parse_recover_flags(rest) {
+        Ok(f) => f,
+        Err(e) => return fail(&e),
+    };
+    let src = match std::fs::canonicalize(image) {
+        Ok(p) => p,
+        Err(e) => return fail(&format!("cannot resolve image: {e}")),
+    };
+    // Conflict check precedes opening/parsing the source (as before).
+    let (pre_dir, pre_name) = match output_dest(out_path) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    if let Err(e) = ensure_no_conflict(std::slice::from_ref(&src), &pre_dir, &pre_name, "image") {
         return fail(&e);
     }
     let (dev, target) = match open(image) {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    match recover_entry(&dev, &target, path, &out_dir, &out_name, out_path) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(&e),
-    }
+    recover_flow(
+        &dev,
+        &target,
+        path,
+        out_path,
+        std::slice::from_ref(&src),
+        "image",
+        flags,
+    )
 }
 
-fn do_recover_device(id: &str, path: &str, out_path: &str) -> ExitCode {
+fn do_recover_device(id: &str, path: &str, out_path: &str, rest: &[String]) -> ExitCode {
+    let flags = match parse_recover_flags(rest) {
+        Ok(f) => f,
+        Err(e) => return fail(&e),
+    };
     let (dev, target, sources) = match open_device(id) {
         Ok(x) => x,
         Err(e) => return fail(&e),
     };
-    let (out_dir, out_name) = match output_dest(out_path) {
-        Ok(x) => x,
-        Err(e) => return fail(&e),
-    };
-    if let Err(e) = ensure_no_conflict(&sources, &out_dir, &out_name, "device") {
-        return fail(&e);
-    }
-    match recover_entry(dev.as_ref(), &target, path, &out_dir, &out_name, out_path) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(&e),
-    }
+    recover_flow(
+        dev.as_ref(),
+        &target,
+        path,
+        out_path,
+        &sources,
+        "device",
+        flags,
+    )
 }
 
 fn opt_str(v: &Option<String>) -> String {
@@ -675,8 +997,28 @@ fn main() -> ExitCode {
         (Some("detect"), 3) => do_detect(&a[2]),
         (Some("scan"), 3) => do_scan(&a[2]),
         (Some("scan"), 4) if a[2] == "--device" => do_scan_device(&a[3]),
-        (Some("recover"), 5) => do_recover(&a[2], &a[3], &a[4]),
-        (Some("recover"), 6) if a[2] == "--device" => do_recover_device(&a[3], &a[4], &a[5]),
+        (Some("scan"), 5) if a[3] == "--save-session" => {
+            do_scan_mode(&a[2], ScanSessionMode::Save(&a[4]))
+        }
+        (Some("scan"), 5) if a[3] == "--load-session" => {
+            do_scan_mode(&a[2], ScanSessionMode::Load(&a[4]))
+        }
+        (Some("scan"), 6) if a[2] == "--device" && a[4] == "--save-session" => {
+            do_scan_device_mode(&a[3], ScanSessionMode::Save(&a[5]))
+        }
+        (Some("scan"), 6) if a[2] == "--device" && a[4] == "--load-session" => {
+            do_scan_device_mode(&a[3], ScanSessionMode::Load(&a[5]))
+        }
+        (Some("recover"), 5) => do_recover(&a[2], &a[3], &a[4], &[]),
+        (Some("recover"), 6) if a[2] == "--device" => do_recover_device(&a[3], &a[4], &a[5], &[]),
+        (Some("recover"), 7) if a[2] != "--device" => do_recover(&a[2], &a[3], &a[4], &a[5..]),
+        (Some("recover"), 8) if a[2] == "--device" => {
+            do_recover_device(&a[3], &a[4], &a[5], &a[6..])
+        }
+        (Some("recover"), 9) if a[2] != "--device" => do_recover(&a[2], &a[3], &a[4], &a[5..]),
+        (Some("recover"), 10) if a[2] == "--device" => {
+            do_recover_device(&a[3], &a[4], &a[5], &a[6..])
+        }
         (Some("carve"), 3) => do_carve(&a[2]),
         (Some("carve"), 4) if a[2] == "--device" => do_carve_device(&a[3]),
         (Some("carve"), 5) => do_carve_extract(&a[2], &a[3], &a[4]),
@@ -684,7 +1026,7 @@ fn main() -> ExitCode {
         (Some("image"), _) => do_image(&a[2..]),
         _ => {
             eprintln!(
-                "usage:\n  mdrs-cli list\n  mdrs-cli detect <image>\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file>\n  mdrs-cli carve <image>\n  mdrs-cli carve <image> <offset-from-list> <output-file>\n  mdrs-cli carve --device <id-from-list>\n  mdrs-cli carve --device <id-from-list> <offset-from-list> <output-file>\n  mdrs-cli image <source-image-or-device> <output.img> [--map <file>]\n  mdrs-cli image --device <id-from-list> <output.img> [--map <file>]"
+                "usage:\n  mdrs-cli list\n  mdrs-cli detect <image>\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli scan <image> --save-session <file>\n  mdrs-cli scan <image> --load-session <file>\n  mdrs-cli scan --device <id-from-list> --save-session <file>\n  mdrs-cli scan --device <id-from-list> --load-session <file>\n  mdrs-cli recover <image> <path-from-scan> <output-file>\n  mdrs-cli recover <image> <path-from-scan> <output-file> [--load-session <file>] [--report <file>]\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file>\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file> [--load-session <file>] [--report <file>]\n  mdrs-cli carve <image>\n  mdrs-cli carve <image> <offset-from-list> <output-file>\n  mdrs-cli carve --device <id-from-list>\n  mdrs-cli carve --device <id-from-list> <offset-from-list> <output-file>\n  mdrs-cli image <source-image-or-device> <output.img> [--map <file>]\n  mdrs-cli image --device <id-from-list> <output.img> [--map <file>]"
             );
             ExitCode::from(2)
         }
