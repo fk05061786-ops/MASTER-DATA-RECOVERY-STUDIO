@@ -2,6 +2,7 @@
 //! sizes and runs come from the disk and are fully validated before any byte
 //! is read or written.
 
+use crate::control::{CancelToken, Control, NoopSink, Progress};
 use crate::ntfs::NtfsBootSector;
 use crate::ntfs_mft::{NtfsData, NtfsRecord};
 use mdrs_ports::{DeviceError, ReadOnlyDevice};
@@ -17,6 +18,7 @@ pub enum RecoverError {
     RunsExhausted,
     RunOutOfBounds,
     Output(String),
+    Cancelled,
 }
 
 impl fmt::Display for RecoverError {
@@ -29,6 +31,7 @@ impl fmt::Display for RecoverError {
             RecoverError::RunsExhausted => write!(f, "data runs shorter than file size"),
             RecoverError::RunOutOfBounds => write!(f, "data run outside volume"),
             RecoverError::Output(m) => write!(f, "output: {m}"),
+            RecoverError::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -52,7 +55,23 @@ pub fn recover_live(
     record: &NtfsRecord,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
-    recover_record(dev, bs, record, out)
+    recover_live_with_control(
+        dev,
+        bs,
+        record,
+        out,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
+}
+
+pub fn recover_live_with_control(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    record: &NtfsRecord,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> Result<u64, RecoverError> {
+    recover_record(dev, bs, record, out, control)
 }
 
 /// Deleted file: identical extraction — NTFS retains the runlist/inline bytes
@@ -64,7 +83,23 @@ pub fn recover_deleted(
     record: &NtfsRecord,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
-    recover_record(dev, bs, record, out)
+    recover_deleted_with_control(
+        dev,
+        bs,
+        record,
+        out,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
+}
+
+pub fn recover_deleted_with_control(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    record: &NtfsRecord,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> Result<u64, RecoverError> {
+    recover_record(dev, bs, record, out, control)
 }
 
 /// Live file resolved through the record table: `$DATA` may live in an
@@ -77,7 +112,25 @@ pub fn recover_live_resolved(
     base_index: usize,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
-    recover_resolved(dev, bs, table, base_index, out, "")
+    recover_live_resolved_with_control(
+        dev,
+        bs,
+        table,
+        base_index,
+        out,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
+}
+
+pub fn recover_live_resolved_with_control(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    table: &[Option<NtfsRecord>],
+    base_index: usize,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> Result<u64, RecoverError> {
+    recover_resolved(dev, bs, table, base_index, out, "", control)
 }
 
 /// Deleted file resolved through the record table (see `recover_live_resolved`).
@@ -89,7 +142,25 @@ pub fn recover_deleted_resolved(
     base_index: usize,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
-    recover_resolved(dev, bs, table, base_index, out, "")
+    recover_deleted_resolved_with_control(
+        dev,
+        bs,
+        table,
+        base_index,
+        out,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
+}
+
+pub fn recover_deleted_resolved_with_control(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    table: &[Option<NtfsRecord>],
+    base_index: usize,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> Result<u64, RecoverError> {
+    recover_resolved(dev, bs, table, base_index, out, "", control)
 }
 
 /// Live named-$DATA-stream extraction through the record table. An unknown
@@ -102,7 +173,27 @@ pub fn recover_live_resolved_named(
     stream_name: &str,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
-    recover_resolved(dev, bs, table, base_index, out, stream_name)
+    recover_live_resolved_named_with_control(
+        dev,
+        bs,
+        table,
+        base_index,
+        stream_name,
+        out,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
+}
+
+pub fn recover_live_resolved_named_with_control(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    table: &[Option<NtfsRecord>],
+    base_index: usize,
+    stream_name: &str,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> Result<u64, RecoverError> {
+    recover_resolved(dev, bs, table, base_index, out, stream_name, control)
 }
 
 /// Deleted named-$DATA-stream extraction (see `recover_live_resolved_named`).
@@ -114,7 +205,27 @@ pub fn recover_deleted_resolved_named(
     stream_name: &str,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
-    recover_resolved(dev, bs, table, base_index, out, stream_name)
+    recover_deleted_resolved_named_with_control(
+        dev,
+        bs,
+        table,
+        base_index,
+        stream_name,
+        out,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
+}
+
+pub fn recover_deleted_resolved_named_with_control(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+    table: &[Option<NtfsRecord>],
+    base_index: usize,
+    stream_name: &str,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> Result<u64, RecoverError> {
+    recover_resolved(dev, bs, table, base_index, out, stream_name, control)
 }
 
 fn recover_resolved(
@@ -124,6 +235,7 @@ fn recover_resolved(
     base_index: usize,
     out: &mut dyn Write,
     stream_name: &str,
+    control: &mut Control<'_>,
 ) -> Result<u64, RecoverError> {
     let Some(base) = table.get(base_index).and_then(Option::as_ref) else {
         return Err(RecoverError::Invalid("record index out of bounds"));
@@ -138,12 +250,12 @@ fn recover_resolved(
         let Some(data) = crate::ntfs_scan::resolved_data(table, base_index) else {
             return Err(RecoverError::Unsupported("no $DATA attribute"));
         };
-        return recover_data(dev, bs, data, out);
+        return recover_data(dev, bs, data, out, control);
     }
     let Some(data) = crate::ntfs_scan::resolved_stream_data(table, base_index, stream_name) else {
         return Err(RecoverError::Unsupported("unknown $DATA stream"));
     };
-    recover_data(dev, bs, data, out)
+    recover_data(dev, bs, data, out, control)
 }
 
 fn recover_record(
@@ -151,6 +263,7 @@ fn recover_record(
     bs: &NtfsBootSector,
     record: &NtfsRecord,
     out: &mut dyn Write,
+    control: &mut Control<'_>,
 ) -> Result<u64, RecoverError> {
     if record.is_dir {
         return Err(RecoverError::Unsupported("directory record"));
@@ -161,7 +274,7 @@ fn recover_record(
     let Some(data) = record.data.as_ref() else {
         return Err(RecoverError::Unsupported("no $DATA attribute"));
     };
-    recover_data(dev, bs, data, out)
+    recover_data(dev, bs, data, out, control)
 }
 
 fn recover_data(
@@ -169,7 +282,11 @@ fn recover_data(
     bs: &NtfsBootSector,
     data: &NtfsData,
     out: &mut dyn Write,
+    control: &mut Control<'_>,
 ) -> Result<u64, RecoverError> {
+    if control.token.is_cancelled() {
+        return Err(RecoverError::Cancelled);
+    }
     let cs = u64::from(bs.cluster_size);
     if cs == 0 || bs.sectors_per_cluster == 0 {
         return Err(RecoverError::Invalid("cluster geometry"));
@@ -241,6 +358,9 @@ fn recover_data(
         let mut take = take_run;
         let mut within: u64 = 0;
         while take > 0 {
+            if control.token.is_cancelled() {
+                return Err(RecoverError::Cancelled);
+            }
             let n = take.min(CHUNK_BYTES as u64) as usize;
             match run.lcn {
                 None => out
@@ -258,6 +378,12 @@ fn recover_data(
             }
             within += n as u64;
             take -= n as u64;
+            control.progress(Progress {
+                stage: "recover",
+                done: data.real_size - (remaining - take_run) - take,
+                total: data.real_size,
+                bad_bytes: 0,
+            });
         }
         remaining -= take_run;
     }
@@ -789,5 +915,32 @@ mod tests {
             let mut out = Vec::new();
             let _ = recover_deleted(&dev, &bs(), &rec, &mut out);
         }
+    }
+
+    #[test]
+    fn cancelled_token_aborts_recovery() {
+        let dev = image(&[(200, b"hello")]);
+        let rec = record(
+            true,
+            Some(NtfsData {
+                name: String::new(),
+                real_size: 5,
+                runs: vec![run(Some(200), 1)],
+                resident: None,
+            }),
+        );
+        let token = crate::control::CancelToken::new();
+        token.cancel();
+        let mut out = Vec::new();
+        let err = recover_live_with_control(
+            &dev,
+            &bs(),
+            &rec,
+            &mut out,
+            &mut Control::new(&token, &mut crate::control::NoopSink),
+        )
+        .unwrap_err();
+        assert_eq!(err, RecoverError::Cancelled);
+        assert!(out.is_empty());
     }
 }

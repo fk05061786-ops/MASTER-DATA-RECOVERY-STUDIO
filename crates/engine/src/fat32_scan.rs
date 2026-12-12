@@ -1,5 +1,6 @@
 //! Directory walk producing a list of live and deleted entries. Input is untrusted.
 
+use crate::control::{CancelToken, Control, NoopSink, Progress};
 use crate::fat32::Fat32BootSector;
 use crate::fat32_dir::parse_dir;
 use crate::fat32_recover::{follow_chain, read_cluster, RecoverError};
@@ -9,15 +10,19 @@ use std::collections::HashSet;
 
 pub use crate::scan_types::{Confidence, ScanResult};
 
-struct Walker<'a> {
+struct Walker<'a, 'c, 'd> {
     dev: &'a dyn ReadOnlyDevice,
     bs: &'a Fat32BootSector,
     visited: HashSet<u32>,
     out: Vec<ScanResult>,
+    control: &'c mut Control<'d>,
 }
 
-impl Walker<'_> {
+impl<'a, 'c, 'd> Walker<'a, 'c, 'd> {
     fn walk(&mut self, first: u32, prefix: &str, depth: usize) -> Result<(), RecoverError> {
+        if self.control.token.is_cancelled() {
+            return Err(RecoverError::Cancelled);
+        }
         if depth > MAX_DEPTH || !self.visited.insert(first) {
             return Ok(());
         }
@@ -27,6 +32,9 @@ impl Walker<'_> {
             buf.extend_from_slice(&read_cluster(self.dev, self.bs, c)?);
         }
         for e in parse_dir(&buf) {
+            if self.control.token.is_cancelled() {
+                return Err(RecoverError::Cancelled);
+            }
             if self.out.len() >= MAX_ENTRIES {
                 return Ok(());
             }
@@ -56,9 +64,38 @@ impl Walker<'_> {
                     Confidence::Live
                 },
             });
+            self.control.progress(Progress {
+                stage: "scan",
+                done: self.out.len() as u64,
+                total: 0,
+                bad_bytes: 0,
+            });
         }
         Ok(())
     }
+}
+
+/// Scan from the root cluster, cooperatively cancellable.
+pub fn scan_with_control(
+    dev: &dyn ReadOnlyDevice,
+    bs: &Fat32BootSector,
+    control: &mut Control<'_>,
+) -> Result<Vec<ScanResult>, RecoverError> {
+    let mut w = Walker {
+        dev,
+        bs,
+        visited: HashSet::new(),
+        out: Vec::new(),
+        control,
+    };
+    let walk_result = w.walk(bs.root_cluster, "", 0);
+    let cancelled = w.control.token.is_cancelled();
+    let out = w.out;
+    walk_result?;
+    if cancelled {
+        return Err(RecoverError::Cancelled);
+    }
+    Ok(out)
 }
 
 /// Scan from the root cluster. Returns live and deleted file entries.
@@ -66,14 +103,11 @@ pub fn scan(
     dev: &dyn ReadOnlyDevice,
     bs: &Fat32BootSector,
 ) -> Result<Vec<ScanResult>, RecoverError> {
-    let mut w = Walker {
+    scan_with_control(
         dev,
         bs,
-        visited: HashSet::new(),
-        out: Vec::new(),
-    };
-    w.walk(bs.root_cluster, "", 0)?;
-    Ok(w.out)
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
 }
 
 #[cfg(test)]
@@ -187,5 +221,38 @@ mod tests {
         let r = run(v);
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].path, "/OK.TXT");
+    }
+
+    #[test]
+    fn scan_cancelled_token_returns_cancelled() {
+        let mut v = image();
+        set_fat(&mut v, 2, EOC);
+        put_entry(&mut v, 2, 0, b"LIVE    TXT", 0x20, 5, 100);
+        let dev = MemoryDevice::new(v);
+        let bs = parse_boot_sector(&dev).unwrap();
+        let token = crate::control::CancelToken::new();
+        token.cancel();
+        let err = scan_with_control(
+            &dev,
+            &bs,
+            &mut Control::new(&token, &mut crate::control::NoopSink),
+        )
+        .unwrap_err();
+        assert_eq!(err, RecoverError::Cancelled);
+        // Uncancelled control scan reports progress and succeeds.
+        let mut seen = 0u64;
+        let rows = scan_with_control(
+            &dev,
+            &bs,
+            &mut crate::control::Control::new(
+                &crate::control::CancelToken::new(),
+                &mut |p: crate::control::Progress| {
+                    seen = p.done;
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(seen >= 1);
     }
 }

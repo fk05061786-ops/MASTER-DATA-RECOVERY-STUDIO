@@ -7,6 +7,7 @@
 //! reported after the output size matches the source size and a SHA-256
 //! of the good ranges in the image matches the bytes read from the source.
 
+use crate::control::{CancelToken, Progress, ProgressSink};
 use mdrs_ports::{DeviceError, ReadOnlyDevice};
 use std::fmt;
 use std::fs::File;
@@ -15,6 +16,7 @@ use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ImageError {
+    Cancelled,
     Device(DeviceError),
     Io(String),
     Invalid(&'static str),
@@ -24,6 +26,7 @@ pub enum ImageError {
 impl fmt::Display for ImageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ImageError::Cancelled => write!(f, "cancelled"),
             ImageError::Device(e) => write!(f, "device: {e}"),
             ImageError::Io(m) => write!(f, "io: {m}"),
             ImageError::Invalid(w) => write!(f, "invalid imaging state: {w}"),
@@ -209,13 +212,6 @@ impl Default for ImageOpts {
             map_path: None,
         }
     }
-}
-
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub struct ImageProgress {
-    pub done: u64,
-    pub total: u64,
-    pub bad_bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -420,7 +416,8 @@ pub fn image_device(
     out: &mut File,
     map: &mut ImageMap,
     opts: &ImageOpts,
-    progress: &mut dyn FnMut(ImageProgress),
+    token: &CancelToken,
+    progress: &mut dyn ProgressSink,
 ) -> Result<ImageReport, ImageError> {
     let total = dev.size();
     if opts.block_size == 0 {
@@ -444,6 +441,12 @@ pub fn image_device(
     let zeros = vec![0u8; sector];
     let mut pos = resumed_from;
     while pos < total {
+        if token.is_cancelled() {
+            if let Some(map_path) = &opts.map_path {
+                map.save(map_path)?;
+            }
+            return Err(ImageError::Cancelled);
+        }
         let n = usize::try_from((total - pos).min(opts.block_size as u64))
             .map_err(|_| ImageError::Invalid("chunk overflow"))?;
         match dev.read_at(pos, &mut buf[..n]) {
@@ -481,7 +484,8 @@ pub fn image_device(
         if let Some(map_path) = &opts.map_path {
             map.save(map_path)?;
         }
-        progress(ImageProgress {
+        progress.on_progress(Progress {
+            stage: "imaging",
             done: pos + n as u64,
             total,
             bad_bytes: map.bad_bytes(),
@@ -489,6 +493,9 @@ pub fn image_device(
         pos += n as u64;
     }
 
+    if token.is_cancelled() {
+        return Err(ImageError::Cancelled);
+    }
     if let Some(map_path) = &opts.map_path {
         map.save(map_path)?;
     }
@@ -512,6 +519,7 @@ fn write_at(out: &mut File, offset: u64, data: &[u8]) -> Result<(), ImageError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::NoopSink;
 
     #[test]
     fn sha256_known_vectors() {
@@ -659,9 +667,14 @@ mod tests {
             .unwrap();
         let mut map = ImageMap::new();
         let mut seen: Vec<u64> = Vec::new();
-        let report = image_device(&dev, &mut out, &mut map, &test_opts(1024, None), &mut |p| {
-            seen.push(p.done)
-        })
+        let report = image_device(
+            &dev,
+            &mut out,
+            &mut map,
+            &test_opts(1024, None),
+            &CancelToken::new(),
+            &mut |p: Progress| seen.push(p.done),
+        )
         .unwrap();
         assert_eq!(report.total, 5000);
         assert_eq!(report.bad_bytes, 0);
@@ -697,6 +710,7 @@ mod tests {
             &mut out,
             &mut map,
             &test_opts(1024, None),
+            &CancelToken::new(),
             &mut |_| {},
         )
         .unwrap();
@@ -725,6 +739,7 @@ mod tests {
             &mut out,
             &mut map,
             &test_opts(4096, None),
+            &CancelToken::new(),
             &mut |_| {},
         )
         .unwrap();
@@ -772,6 +787,7 @@ mod tests {
             &mut out,
             &mut map,
             &test_opts(2048, None),
+            &CancelToken::new(),
             &mut |_| {},
         )
         .unwrap();
@@ -799,12 +815,19 @@ mod tests {
             let mut map = ImageMap::new();
             let mut calls = 0u32;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                image_device(&dev, &mut out, &mut map, &opts, &mut |_| {
-                    calls += 1;
-                    if calls == 2 {
-                        panic!("simulated interruption");
-                    }
-                })
+                image_device(
+                    &dev,
+                    &mut out,
+                    &mut map,
+                    &opts,
+                    &CancelToken::new(),
+                    &mut |_| {
+                        calls += 1;
+                        if calls == 2 {
+                            panic!("simulated interruption");
+                        }
+                    },
+                )
             }));
             assert!(result.is_err());
         }
@@ -821,12 +844,19 @@ mod tests {
         let mut map = ImageMap::load(&map_path).unwrap();
         let mut first_done = 0u64;
         let mut seen_first = false;
-        let report = image_device(&dev, &mut out, &mut map, &opts, &mut |p| {
-            if !seen_first {
-                seen_first = true;
-                first_done = p.done;
-            }
-        })
+        let report = image_device(
+            &dev,
+            &mut out,
+            &mut map,
+            &opts,
+            &CancelToken::new(),
+            &mut |p: Progress| {
+                if !seen_first {
+                    seen_first = true;
+                    first_done = p.done;
+                }
+            },
+        )
         .unwrap();
         assert_eq!(report.resumed_from, 2048);
         assert_eq!(first_done, 3072);
@@ -864,6 +894,7 @@ mod tests {
             &mut out,
             &mut map,
             &test_opts(1024, None),
+            &CancelToken::new(),
             &mut |_| {},
         )
         .unwrap_err();
@@ -885,6 +916,7 @@ mod tests {
             &mut out2,
             &mut map2,
             &test_opts(1024, None),
+            &CancelToken::new(),
             &mut |_| {},
         )
         .unwrap();
@@ -896,6 +928,144 @@ mod tests {
         drop(out2);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(&path2).ok();
+    }
+
+    #[test]
+    fn cancel_before_start_writes_nothing() {
+        let dev = FakeDevice::new(pattern(4096), &[]);
+        let path = temp_path("cancel0");
+        let _ = std::fs::remove_file(&path);
+        let mut out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut map = ImageMap::new();
+        let token = CancelToken::new();
+        token.cancel();
+        let err = image_device(
+            &dev,
+            &mut out,
+            &mut map,
+            &test_opts(1024, None),
+            &token,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, ImageError::Cancelled);
+        assert!(map.ranges.is_empty());
+        drop(out);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn cancel_mid_imaging_then_resume_completes() {
+        let data = pattern(8192);
+        let dev = FakeDevice::new(data.clone(), &[]);
+        let path = temp_path("cancelmid");
+        let map_path = temp_path("cancelmid-map");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&map_path);
+        let opts = test_opts(1024, Some(map_path.clone()));
+        let token = CancelToken::new();
+        let token2 = token.clone();
+        let mut progress_seen: Vec<u64> = Vec::new();
+        {
+            let mut out = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let mut map = ImageMap::new();
+            let err = image_device(
+                &dev,
+                &mut out,
+                &mut map,
+                &opts,
+                &token,
+                &mut |p: Progress| {
+                    progress_seen.push(p.done);
+                    if p.done >= 2048 {
+                        token2.cancel();
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, ImageError::Cancelled);
+            // Map saved on disk covers exactly the completed prefix.
+            assert_eq!(ImageMap::load(&map_path).unwrap().processed(), 2048);
+        }
+        assert!(
+            progress_seen.windows(2).all(|w| w[0] <= w[1]),
+            "{progress_seen:?}"
+        );
+        // Resume with a fresh token to byte-exact completion.
+        let mut out = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut map = ImageMap::load(&map_path).unwrap();
+        let mut dones: Vec<u64> = Vec::new();
+        let report = image_device(
+            &dev,
+            &mut out,
+            &mut map,
+            &opts,
+            &CancelToken::new(),
+            &mut |p: Progress| dones.push(p.done),
+        )
+        .unwrap();
+        assert_eq!(report.resumed_from, 2048);
+        assert_eq!(report.bad_bytes, 0);
+        assert!(dones.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(*dones.last().unwrap(), 8192);
+        drop(out);
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&map_path).ok();
+    }
+
+    #[test]
+    fn imaging_on_512kib_stack_thread() {
+        let data = pattern(3000);
+        let dev = FakeDevice::new(data.clone(), &[]);
+        let path = temp_path("smallstack");
+        let _ = std::fs::remove_file(&path);
+        let path2 = path.clone();
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || -> Result<Vec<u8>, String> {
+                let mut out = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path2)
+                    .map_err(|e| e.to_string())?;
+                let mut map = ImageMap::new();
+                let opts = ImageOpts {
+                    block_size: 1024,
+                    sector_size: 512,
+                    sector_retries: 2,
+                    map_path: None,
+                };
+                image_device(
+                    &dev,
+                    &mut out,
+                    &mut map,
+                    &opts,
+                    &CancelToken::new(),
+                    &mut NoopSink,
+                )
+                .map_err(|e| e.to_string())?;
+                std::fs::read(&path2).map_err(|e| e.to_string())
+            })
+            .expect("spawn");
+        let got = handle.join().expect("thread panicked").unwrap();
+        assert_eq!(got, data);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

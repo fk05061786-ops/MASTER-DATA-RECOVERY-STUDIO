@@ -5,12 +5,14 @@
 //! corrupt/hostile bytes never panic. A carved hit is only *shaped* like a
 //! file (header + footer within caps) — it is always unverified.
 
+use crate::control::{CancelToken, Control, NoopSink, Progress};
 use mdrs_ports::{DeviceError, ReadOnlyDevice};
 use std::fmt;
 use std::io::Write;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CarveError {
+    Cancelled,
     Device(DeviceError),
     Invalid(&'static str),
     Output(String),
@@ -19,6 +21,7 @@ pub enum CarveError {
 impl fmt::Display for CarveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CarveError::Cancelled => write!(f, "cancelled"),
             CarveError::Device(e) => write!(f, "device: {e}"),
             CarveError::Invalid(w) => write!(f, "invalid carved hit: {w}"),
             CarveError::Output(m) => write!(f, "output: {m}"),
@@ -80,6 +83,7 @@ fn find_pattern(
     from: u64,
     limit: u64,
     pat: &[u8],
+    token: &CancelToken,
 ) -> Result<Option<u64>, CarveError> {
     if pat.is_empty() || from >= limit.min(total) {
         return Ok(None);
@@ -91,6 +95,9 @@ fn find_pattern(
     let mut pos = from;
     let mut searched_from = from;
     while pos < limit {
+        if token.is_cancelled() {
+            return Err(CarveError::Cancelled);
+        }
         let n = usize::try_from((limit - pos).min(CHUNK_BYTES as u64))
             .map_err(|_| CarveError::Invalid("chunk size overflow"))?;
         dev.read_at(pos, &mut buf[..n])?;
@@ -132,6 +139,7 @@ fn find_header(
     dev: &dyn ReadOnlyDevice,
     total: u64,
     from: u64,
+    token: &CancelToken,
 ) -> Result<Option<(u64, CarveKind)>, CarveError> {
     // Single pass over all three patterns (earliest absolute offset wins).
     let patterns: [(&[u8], CarveKind); 3] = [
@@ -146,6 +154,9 @@ fn find_header(
     let mut tail: Vec<u8> = Vec::new();
     let mut pos = from;
     while pos < total {
+        if token.is_cancelled() {
+            return Err(CarveError::Cancelled);
+        }
         let n = usize::try_from((total - pos).min(CHUNK_BYTES as u64))
             .map_err(|_| CarveError::Invalid("chunk size overflow"))?;
         dev.read_at(pos, &mut buf[..n])?;
@@ -199,6 +210,7 @@ fn validate_candidate(
     total: u64,
     off: u64,
     kind: CarveKind,
+    token: &CancelToken,
 ) -> Result<Option<u64>, CarveError> {
     let limit = off
         .checked_add(MAX_HIT_BYTES)
@@ -210,7 +222,7 @@ fn validate_candidate(
         CarveKind::Jpeg => (JPEG_FOOTER, 2),
         CarveKind::Pdf => (PDF_FOOTER, 5),
     };
-    let Some(foot) = find_pattern(dev, total, off, limit, pat)? else {
+    let Some(foot) = find_pattern(dev, total, off, limit, pat, token)? else {
         return Ok(None);
     };
     let size = foot
@@ -227,23 +239,40 @@ fn validate_candidate(
 /// Stops at `MAX_HITS`; scanning resumes after each hit's end, and after a
 /// truncated candidate at the next byte (no nested hits are emitted).
 pub fn scan_carves(dev: &dyn ReadOnlyDevice) -> Result<Vec<CarveResult>, CarveError> {
+    scan_carves_with_control(dev, &mut Control::new(&CancelToken::new(), &mut NoopSink))
+}
+
+/// Scan the whole device, cooperatively cancellable.
+pub fn scan_carves_with_control(
+    dev: &dyn ReadOnlyDevice,
+    control: &mut Control<'_>,
+) -> Result<Vec<CarveResult>, CarveError> {
     let total = dev.size();
     let mut hits = Vec::new();
     let mut pos: u64 = 0;
     while pos < total && hits.len() < MAX_HITS {
-        let Some((off, kind)) = find_header(dev, total, pos)? else {
+        if control.token.is_cancelled() {
+            return Err(CarveError::Cancelled);
+        }
+        let Some((off, kind)) = find_header(dev, total, pos, control.token)? else {
             break;
         };
         if kind == CarveKind::Png && !png_ihdr_ok(dev, total, off)? {
             pos = off + 1;
             continue;
         }
-        match validate_candidate(dev, total, off, kind)? {
+        match validate_candidate(dev, total, off, kind, control.token)? {
             Some(size) => {
                 hits.push(CarveResult {
                     offset: off,
                     size,
                     kind,
+                });
+                control.progress(Progress {
+                    stage: "carve",
+                    done: hits.len() as u64,
+                    total: 0,
+                    bad_bytes: 0,
                 });
                 pos = off + size;
             }
@@ -262,6 +291,21 @@ pub fn extract_carve(
     hit: &CarveResult,
     out: &mut dyn Write,
 ) -> Result<u64, CarveError> {
+    extract_carve_with_control(
+        dev,
+        hit,
+        out,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
+}
+
+/// Extract one hit, cooperatively cancellable between chunks.
+pub fn extract_carve_with_control(
+    dev: &dyn ReadOnlyDevice,
+    hit: &CarveResult,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+) -> Result<u64, CarveError> {
     if hit.size == 0 || hit.size > MAX_HIT_BYTES {
         return Err(CarveError::Invalid("hit size exceeds cap"));
     }
@@ -275,6 +319,9 @@ pub fn extract_carve(
     let mut buf = vec![0u8; CHUNK_BYTES];
     let mut done: u64 = 0;
     while done < hit.size {
+        if control.token.is_cancelled() {
+            return Err(CarveError::Cancelled);
+        }
         let n = usize::try_from((hit.size - done).min(CHUNK_BYTES as u64))
             .map_err(|_| CarveError::Invalid("chunk size overflow"))?;
         let at = hit
@@ -477,5 +524,33 @@ mod tests {
                 let _ = extract_carve(&dev, hit, &mut out);
             }
         }
+    }
+
+    #[test]
+    fn scan_cancelled_token_returns_cancelled() {
+        let jpeg: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 0xFF, 0xD9];
+        let dev = image(4096, &[(100, jpeg)]);
+        let token = crate::control::CancelToken::new();
+        token.cancel();
+        assert_eq!(
+            scan_carves_with_control(
+                &dev,
+                &mut Control::new(&token, &mut crate::control::NoopSink)
+            ),
+            Err(CarveError::Cancelled)
+        );
+        // Sink cancels after the first hit: scan aborts with Cancelled,
+        // never presenting the partial hit list as success.
+        let token2 = crate::control::CancelToken::new();
+        let token3 = token2.clone();
+        let dev2 = image(4096, &[(100, jpeg), (1000, jpeg)]);
+        let err = scan_carves_with_control(
+            &dev2,
+            &mut Control::new(&token2, &mut |_p: Progress| {
+                token3.cancel();
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err, CarveError::Cancelled);
     }
 }

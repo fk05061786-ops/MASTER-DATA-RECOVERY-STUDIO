@@ -97,7 +97,15 @@
   (incl. carved offsets) and `--report` appends a sanitized per-file report
   (source/output paths, size, output SHA-256, LIVE / BEST-EFFORT UNVERIFIED /
   CARVED UNVERIFIED label, error) on success and failure alike
-- 236 engine + 25 ports + 6 engine E2E + 5 fuzz corpus + 12 CLI unit + 31 CLI binary tests (315 total),
+- M6 Step 3: cancellation + progress hooks — std-only `CancelToken`
+  (`Arc<AtomicBool>`, no new dependency) and `ProgressSink` threaded through
+  imaging, FAT32/exFAT/NTFS scan walks, carve scan/extract and all recover
+  copy loops; cancelled ops return typed `Cancelled` errors, imaging stays
+  resumable via its map, recover removes partial output, reports record
+  `CANCELLED`, scans never present partial results as complete; CLI Ctrl-C
+  via dependency-free `signal(2)`/console-handler FFI prints
+  "cancelled, state saved/resumable"
+- 248 engine + 25 ports + 6 engine E2E + 5 fuzz corpus + 13 CLI unit + 31 CLI binary tests (328 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
 - `cargo check --workspace --target x86_64-pc-windows-msvc` passes locally

@@ -1,5 +1,6 @@
 //! FAT32 cluster chain following and content extraction. Input is untrusted.
 
+use crate::control::{CancelToken, Control, NoopSink, Progress};
 use crate::fat32::Fat32BootSector;
 use mdrs_ports::{DeviceError, ReadOnlyDevice};
 use std::fmt;
@@ -15,6 +16,7 @@ pub enum RecoverError {
     ChainTooShort,
     SizeTooLarge,
     Output(String),
+    Cancelled,
 }
 
 impl fmt::Display for RecoverError {
@@ -27,6 +29,7 @@ impl fmt::Display for RecoverError {
             RecoverError::ChainLoop => write!(f, "cluster chain loops or is too long"),
             RecoverError::ChainTooShort => write!(f, "chain shorter than file size"),
             RecoverError::SizeTooLarge => write!(f, "file size exceeds volume"),
+            RecoverError::Cancelled => write!(f, "cancelled"),
             RecoverError::Output(m) => write!(f, "output: {m}"),
         }
     }
@@ -132,10 +135,14 @@ fn copy_clusters(
     clusters: impl Iterator<Item = u32>,
     size: u64,
     out: &mut dyn Write,
+    control: &mut Control<'_>,
 ) -> Result<u64, RecoverError> {
     let mut buf = vec![0u8; g.cluster_bytes as usize];
     let mut remaining = size;
     for c in clusters {
+        if control.token.is_cancelled() {
+            return Err(RecoverError::Cancelled);
+        }
         if remaining == 0 {
             break;
         }
@@ -145,6 +152,12 @@ fn copy_clusters(
         out.write_all(&buf[..n])
             .map_err(|e| RecoverError::Output(e.to_string()))?;
         remaining -= n as u64;
+        control.progress(Progress {
+            stage: "recover",
+            done: size - remaining,
+            total: size,
+            bad_bytes: 0,
+        });
     }
     Ok(size - remaining)
 }
@@ -156,6 +169,25 @@ pub fn recover_live(
     first: u32,
     size: u32,
     out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    recover_live_with_control(
+        dev,
+        bs,
+        first,
+        size,
+        out,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
+}
+
+/// Live file extraction, cooperatively cancellable between clusters.
+pub fn recover_live_with_control(
+    dev: &dyn ReadOnlyDevice,
+    bs: &Fat32BootSector,
+    first: u32,
+    size: u32,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
 ) -> Result<u64, RecoverError> {
     if size == 0 {
         return Ok(0);
@@ -170,7 +202,7 @@ pub fn recover_live(
     if (chain.len() as u64) < need {
         return Err(RecoverError::ChainTooShort);
     }
-    copy_clusters(dev, &g, chain.into_iter(), size, out)
+    copy_clusters(dev, &g, chain.into_iter(), size, out, control)
 }
 
 /// Deleted file: BEST EFFORT ONLY. The FAT chain is gone after deletion, so this
@@ -182,6 +214,24 @@ pub fn recover_deleted_contiguous_guess(
     first: u32,
     size: u32,
     out: &mut dyn Write,
+) -> Result<u64, RecoverError> {
+    recover_deleted_with_control(
+        dev,
+        bs,
+        first,
+        size,
+        out,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
+}
+
+pub fn recover_deleted_with_control(
+    dev: &dyn ReadOnlyDevice,
+    bs: &Fat32BootSector,
+    first: u32,
+    size: u32,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
 ) -> Result<u64, RecoverError> {
     if size == 0 {
         return Ok(0);
@@ -198,7 +248,7 @@ pub fn recover_deleted_contiguous_guess(
         .ok_or(RecoverError::InvalidCluster(first))?;
     cluster_offset(&g, first)?;
     cluster_offset(&g, last)?;
-    copy_clusters(dev, &g, first..=last, size, out)
+    copy_clusters(dev, &g, first..=last, size, out, control)
 }
 
 #[cfg(test)]
@@ -348,5 +398,27 @@ mod tests {
             let mut out = Vec::new();
             let _ = recover_live(&dev, &bs, start, 5000, &mut out);
         }
+    }
+
+    #[test]
+    fn cancelled_token_aborts_live_recovery() {
+        let mut v = image();
+        v[coff(5)..coff(5) + BPS].fill(b'A');
+        set_fat(&mut v, 5, EOC);
+        let (dev, bs) = open(v);
+        let token = crate::control::CancelToken::new();
+        token.cancel();
+        let mut out: Vec<u8> = Vec::new();
+        let err = recover_live_with_control(
+            &dev,
+            &bs,
+            5,
+            512,
+            &mut out,
+            &mut Control::new(&token, &mut crate::control::NoopSink),
+        )
+        .unwrap_err();
+        assert_eq!(err, RecoverError::Cancelled);
+        assert!(out.is_empty());
     }
 }

@@ -1,5 +1,6 @@
 //! exFAT directory walk producing live and deleted entries. Input is untrusted.
 
+use crate::control::{CancelToken, Control, NoopSink, Progress};
 use crate::exfat::ExFatBootSector;
 use crate::exfat_dir::{compute_name_hash, load_upcase_table, parse_dir};
 use crate::exfat_recover::{follow_chain, read_cluster, RecoverError};
@@ -7,16 +8,20 @@ use crate::scan_types::{Confidence, ScanResult, MAX_DEPTH, MAX_ENTRIES};
 use mdrs_ports::ReadOnlyDevice;
 use std::collections::HashSet;
 
-struct Walker<'a> {
+struct Walker<'a, 'c, 'd> {
     dev: &'a dyn ReadOnlyDevice,
     bs: &'a ExFatBootSector,
     visited: HashSet<u32>,
     out: Vec<ScanResult>,
     upcase: Option<Vec<u16>>,
+    control: &'c mut Control<'d>,
 }
 
-impl Walker<'_> {
+impl<'a, 'c, 'd> Walker<'a, 'c, 'd> {
     fn walk(&mut self, first: u32, prefix: &str, depth: usize) -> Result<(), RecoverError> {
+        if self.control.token.is_cancelled() {
+            return Err(RecoverError::Cancelled);
+        }
         if depth > MAX_DEPTH || !self.visited.insert(first) {
             return Ok(());
         }
@@ -26,6 +31,9 @@ impl Walker<'_> {
             buf.extend_from_slice(&read_cluster(self.dev, self.bs, c)?);
         }
         for mut e in parse_dir(&buf) {
+            if self.control.token.is_cancelled() {
+                return Err(RecoverError::Cancelled);
+            }
             if let Some(table) = &self.upcase {
                 e.hash_ok = Some(compute_name_hash(table, &e.name) == e.name_hash);
             }
@@ -56,15 +64,22 @@ impl Walker<'_> {
                     Confidence::Live
                 },
             });
+            self.control.progress(Progress {
+                stage: "scan",
+                done: self.out.len() as u64,
+                total: 0,
+                bad_bytes: 0,
+            });
         }
         Ok(())
     }
 }
 
-/// Scan from the root cluster. Returns live and deleted file entries.
-pub fn scan(
+/// Scan from the root cluster, cooperatively cancellable.
+pub fn scan_with_control(
     dev: &dyn ReadOnlyDevice,
     bs: &ExFatBootSector,
+    control: &mut Control<'_>,
 ) -> Result<Vec<ScanResult>, RecoverError> {
     // Load the up-case table once from the root directory (if usable) so
     // name hashes can be verified during the walk. Any failure leaves
@@ -83,9 +98,28 @@ pub fn scan(
         visited: HashSet::new(),
         out: Vec::new(),
         upcase,
+        control,
     };
-    w.walk(bs.root_cluster, "", 0)?;
-    Ok(w.out)
+    let walk_result = w.walk(bs.root_cluster, "", 0);
+    let cancelled = w.control.token.is_cancelled();
+    let out = w.out;
+    walk_result?;
+    if cancelled {
+        return Err(RecoverError::Cancelled);
+    }
+    Ok(out)
+}
+
+/// Scan from the root cluster. Returns live and deleted file entries.
+pub fn scan(
+    dev: &dyn ReadOnlyDevice,
+    bs: &ExFatBootSector,
+) -> Result<Vec<ScanResult>, RecoverError> {
+    scan_with_control(
+        dev,
+        bs,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
 }
 
 #[cfg(test)]
@@ -359,5 +393,23 @@ mod tests {
         let dev = MemoryDevice::new(v);
         let bs = parse_boot_sector(&dev).unwrap();
         let _ = scan(&dev, &bs);
+    }
+
+    #[test]
+    fn scan_cancelled_token_returns_cancelled() {
+        let mut v = image();
+        set_fat(&mut v, 2, EOC);
+        put_set(&mut v, 2, 0, &file_set("LIVE.TXT", false, false, 5, 100));
+        let dev = MemoryDevice::new(v);
+        let bs = parse_boot_sector(&dev).unwrap();
+        let token = crate::control::CancelToken::new();
+        token.cancel();
+        let err = scan_with_control(
+            &dev,
+            &bs,
+            &mut Control::new(&token, &mut crate::control::NoopSink),
+        )
+        .unwrap_err();
+        assert_eq!(err, RecoverError::Cancelled);
     }
 }

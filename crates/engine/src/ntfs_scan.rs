@@ -10,6 +10,7 @@ use super::ntfs_mft::{
     NtfsFileName, NtfsIndexEntry, NtfsRecord, NtfsRun,
 };
 use super::scan_types::{Confidence, ScanResult, MAX_DEPTH, MAX_ENTRIES};
+use crate::control::{CancelToken, Control, NoopSink, Progress};
 use mdrs_ports::ReadOnlyDevice;
 use std::collections::HashSet;
 
@@ -132,11 +133,15 @@ fn read_table(
     lay: &Layout,
     rec_size: u64,
     count: u64,
+    token: &CancelToken,
 ) -> Result<Vec<Option<NtfsRecord>>, NtfsError> {
     let n = usize::try_from(count).map_err(|_| NtfsError::Invalid("too many records"))?;
     let rec_len = usize::try_from(rec_size).map_err(|_| NtfsError::Invalid("record too large"))?;
     let mut table = Vec::with_capacity(n);
     for i in 0..n {
+        if token.is_cancelled() {
+            return Err(NtfsError::Cancelled);
+        }
         let rel = u64::try_from(i)
             .ok()
             .and_then(|i| i.checked_mul(rec_size))
@@ -197,9 +202,10 @@ fn by_parent_best(names: &[NtfsFileName]) -> Option<&NtfsFileName> {
 
 /// Load the full MFT record table for a parsed boot sector.
 /// The root directory record (index 5) must be present and parseable.
-pub fn load_records(
+pub fn load_records_with_control(
     dev: &dyn ReadOnlyDevice,
     bs: &NtfsBootSector,
+    control: &mut Control<'_>,
 ) -> Result<Vec<Option<NtfsRecord>>, NtfsError> {
     let rec_size = u64::from(bs.mft_record_size);
     let cs = u64::from(bs.cluster_size);
@@ -229,7 +235,13 @@ pub fn load_records(
     if count == 0 {
         return Err(NtfsError::Invalid("empty mft"));
     }
-    let table = read_table(dev, bs, &lay, rec_size, count)?;
+    let table = read_table(dev, bs, &lay, rec_size, count, control.token)?;
+    control.progress(Progress {
+        stage: "scan",
+        done: table.len() as u64,
+        total: table.len() as u64,
+        bad_bytes: 0,
+    });
 
     // Root directory must be present and parseable.
     table
@@ -242,6 +254,15 @@ pub fn load_records(
     let mut table = table;
     let mut materialized: Vec<(usize, Vec<NtfsAttrListEntry>)> = Vec::new();
     for (idx, rec_opt) in table.iter().enumerate() {
+        if control.token.is_cancelled() {
+            return Err(NtfsError::Cancelled);
+        }
+        control.progress(Progress {
+            stage: "scan",
+            done: idx as u64 + 1,
+            total: table.len() as u64,
+            bad_bytes: 0,
+        });
         let Some(rec) = rec_opt.as_ref() else {
             continue;
         };
@@ -359,6 +380,18 @@ fn read_runs_bytes(
         return Err(NtfsError::Invalid("attribute list runs short"));
     }
     Ok(out)
+}
+
+/// Load the full MFT record table (uncancellable convenience wrapper).
+pub fn load_records(
+    dev: &dyn ReadOnlyDevice,
+    bs: &NtfsBootSector,
+) -> Result<Vec<Option<NtfsRecord>>, NtfsError> {
+    load_records_with_control(
+        dev,
+        bs,
+        &mut Control::new(&CancelToken::new(), &mut NoopSink),
+    )
 }
 
 /// Validate an attribute-list reference to an extension record of `base_idx`.
@@ -504,11 +537,28 @@ pub fn resolved_stream_data<'a>(
 }
 
 fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
+    collect_entries_with_control(table, &mut Control::new(&CancelToken::new(), &mut NoopSink))
+        .unwrap_or_default()
+}
+
+fn collect_entries_with_control(
+    table: &[Option<NtfsRecord>],
+    control: &mut Control<'_>,
+) -> Result<Vec<(ScanResult, usize)>, NtfsError> {
     // Emit one row per (record, parent) pair: DOS/Win32 aliases of the same
     // file under one parent collapse to the best-ranked name; hard links under
     // different parents each get a path.
     let mut out = Vec::new();
     for (idx, rec_opt) in table.iter().enumerate() {
+        if control.token.is_cancelled() {
+            return Err(NtfsError::Cancelled);
+        }
+        control.progress(Progress {
+            stage: "scan",
+            done: idx as u64 + 1,
+            total: table.len() as u64,
+            bad_bytes: 0,
+        });
         let Some(rec) = rec_opt.as_ref() else {
             continue;
         };
@@ -538,7 +588,7 @@ fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
                 continue;
             };
             if out.len() >= MAX_ENTRIES {
-                return out;
+                return Ok(out);
             }
             let size = data.map(|d| d.real_size).unwrap_or(name.size);
             let first_cluster = data
@@ -561,7 +611,7 @@ fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
             ));
             for stream in resolved_named_streams(table, idx) {
                 if out.len() >= MAX_ENTRIES {
-                    return out;
+                    return Ok(out);
                 }
                 let sfc = stream
                     .runs
@@ -681,7 +731,7 @@ fn collect_entries(table: &[Option<NtfsRecord>]) -> Vec<(ScanResult, usize)> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Locate the MFT record index for a scan path, reusing scan's ranking and
@@ -717,13 +767,20 @@ pub fn locate_stream_path(table: &[Option<NtfsRecord>], path: &str) -> Option<(u
 /// Live entries get `Confidence::Live`; deleted ones get
 /// `Confidence::BestEffortGuess`. Paths are best-effort: entries whose
 /// parent chain cannot be verified are skipped rather than guessed.
-pub fn scan(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, NtfsError> {
+pub fn scan_with_control(
+    dev: &dyn ReadOnlyDevice,
+    control: &mut Control<'_>,
+) -> Result<Vec<ScanResult>, NtfsError> {
     let bs = parse_boot_sector(dev)?;
-    let table = load_records(dev, &bs)?;
-    Ok(collect_entries(&table)
+    let table = load_records_with_control(dev, &bs, control)?;
+    Ok(collect_entries_with_control(&table, control)?
         .into_iter()
         .map(|(r, _)| r)
         .collect())
+}
+
+pub fn scan(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, NtfsError> {
+    scan_with_control(dev, &mut Control::new(&CancelToken::new(), &mut NoopSink))
 }
 
 #[cfg(test)]
@@ -1860,5 +1917,18 @@ mod tests {
         assert_eq!(got, vec![(8190 % 251) as u8, (8191 % 251) as u8, 7u8, 8u8,]);
         // Past the end → error.
         assert!(read_range(&dev, &lay, 12287, 4).is_err());
+    }
+
+    #[test]
+    fn scan_cancelled_token_returns_cancelled() {
+        let dev = MemoryDevice::new(fixture_image());
+        let token = crate::control::CancelToken::new();
+        token.cancel();
+        let err = scan_with_control(
+            &dev,
+            &mut Control::new(&token, &mut crate::control::NoopSink),
+        )
+        .unwrap_err();
+        assert_eq!(err, NtfsError::Cancelled);
     }
 }

@@ -6,6 +6,7 @@ use std::fmt;
 #[derive(Debug, PartialEq, Eq)]
 pub enum NtfsError {
     Device(DeviceError),
+    Cancelled,
     BadSignature,
     Invalid(&'static str),
 }
@@ -13,6 +14,7 @@ pub enum NtfsError {
 impl fmt::Display for NtfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            NtfsError::Cancelled => write!(f, "cancelled"),
             NtfsError::Device(e) => write!(f, "device: {e}"),
             NtfsError::BadSignature => write!(f, "missing NTFS signature or 0x55AA"),
             NtfsError::Invalid(w) => write!(f, "invalid boot sector field: {w}"),

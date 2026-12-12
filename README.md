@@ -22,6 +22,8 @@ up-case name hashes when a valid up-case table is present (mismatches list
 best-effort, never Live). Scan sessions (`--save-session`/`--load-session`)
 skip rescanning when the source identity matches, and `--report` writes a
 per-file recovery report (size, SHA-256 of output, unverified labels).
+Long operations (imaging, scan, recover, carve) support cooperative
+Ctrl-C cancellation with resumable/cleanly-marked state.
 
 Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names,
 filesystem detection, exFAT boot sector + directory entries + FAT chain walk + directory scan

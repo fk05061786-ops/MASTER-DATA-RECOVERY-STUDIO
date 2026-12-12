@@ -1,25 +1,22 @@
-use mdrs_engine::carve::{extract_carve, scan_carves};
-use mdrs_engine::exfat::{parse_boot_sector as parse_exfat_boot_sector, ExFatBootSector};
-use mdrs_engine::exfat_recover::{
-    recover_deleted_contiguous_guess as exfat_recover_deleted, recover_live as exfat_recover_live,
+use mdrs_engine::carve::{extract_carve_with_control, scan_carves_with_control};
+use mdrs_engine::control::{
+    install_ctrlc_handler, CancelToken, Control, NoopSink, Progress, ProgressSink,
 };
+use mdrs_engine::exfat::{parse_boot_sector as parse_exfat_boot_sector, ExFatBootSector};
 use mdrs_engine::exfat_scan::scan as exfat_scan;
 use mdrs_engine::fat32::{parse_boot_sector, Fat32BootSector};
-use mdrs_engine::fat32_recover::{recover_deleted_contiguous_guess, recover_live};
 use mdrs_engine::fat32_scan::{scan, Confidence};
 use mdrs_engine::fs_detect::{detect_filesystem, FilesystemKind};
 use mdrs_engine::imaging::{image_device, ImageMap, ImageOpts};
 use mdrs_engine::ntfs::{parse_boot_sector as parse_ntfs_boot_sector, NtfsBootSector};
 use mdrs_engine::ntfs_recover::{
-    recover_deleted_resolved as ntfs_recover_deleted,
-    recover_deleted_resolved_named as ntfs_recover_deleted_named,
-    recover_live_resolved as ntfs_recover_live,
-    recover_live_resolved_named as ntfs_recover_live_named,
+    recover_deleted_resolved_named_with_control as ntfs_recover_deleted_named_with,
+    recover_deleted_resolved_with_control as ntfs_recover_deleted_with,
+    recover_live_resolved_named_with_control as ntfs_recover_live_named_with,
+    recover_live_resolved_with_control as ntfs_recover_live_with,
 };
+use mdrs_engine::ntfs_scan::locate_stream_path as ntfs_locate_stream_path;
 use mdrs_engine::ntfs_scan::scan as ntfs_scan;
-use mdrs_engine::ntfs_scan::{
-    load_records as ntfs_load_records, locate_stream_path as ntfs_locate_stream_path,
-};
 use mdrs_engine::report::{append_report, confidence_label, sha256_of_file, ReportEntry};
 use mdrs_engine::scan_types::ScanResult;
 use mdrs_engine::session::{
@@ -31,6 +28,25 @@ use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+static CLI_TOKEN: std::sync::OnceLock<CancelToken> = std::sync::OnceLock::new();
+
+/// Process-wide cancellation token wired to Ctrl-C (installed once).
+fn cli_token() -> CancelToken {
+    CLI_TOKEN
+        .get_or_init(|| {
+            let t = CancelToken::new();
+            install_ctrlc_handler(t.clone());
+            t
+        })
+        .clone()
+}
+
+fn note_if_cancelled(token: &CancelToken) {
+    if token.is_cancelled() {
+        eprintln!("cancelled, state saved/resumable");
+    }
+}
 
 fn fail(msg: &str) -> ExitCode {
     eprintln!("{msg}");
@@ -129,6 +145,13 @@ fn print_scan(list: &[ScanResult]) -> ExitCode {
 }
 
 fn scan_results(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, String> {
+    scan_results_with_control(dev, &mut Control::new(&CancelToken::new(), &mut NoopSink))
+}
+
+fn scan_results_with_control(
+    dev: &dyn ReadOnlyDevice,
+    control: &mut Control<'_>,
+) -> Result<Vec<ScanResult>, String> {
     let mut b = [0u8; 512];
     dev.read_at(0, &mut b)
         .map_err(|e| format!("cannot read boot sector: {e}"))?;
@@ -136,16 +159,19 @@ fn scan_results(dev: &dyn ReadOnlyDevice) -> Result<Vec<ScanResult>, String> {
         FilesystemKind::Fat32 => {
             let bs =
                 parse_boot_sector(dev).map_err(|e| format!("not a valid FAT32 volume: {e}"))?;
-            scan(dev, &bs).map_err(|e| format!("scan failed: {e}"))
+            mdrs_engine::fat32_scan::scan_with_control(dev, &bs, control)
+                .map_err(|e| format!("scan failed: {e}"))
         }
         FilesystemKind::ExFat => {
             let bs = parse_exfat_boot_sector(dev)
                 .map_err(|e| format!("not a valid exFAT volume: {e}"))?;
-            exfat_scan(dev, &bs).map_err(|e| format!("scan failed: {e}"))
+            mdrs_engine::exfat_scan::scan_with_control(dev, &bs, control)
+                .map_err(|e| format!("scan failed: {e}"))
         }
         FilesystemKind::Ntfs => {
             parse_ntfs_boot_sector(dev).map_err(|e| format!("not a valid NTFS volume: {e}"))?;
-            ntfs_scan(dev).map_err(|e| format!("scan failed: {e}"))
+            mdrs_engine::ntfs_scan::scan_with_control(dev, control)
+                .map_err(|e| format!("scan failed: {e}"))
         }
         FilesystemKind::Unknown => Err("unknown filesystem (run detect on the image)".into()),
     }
@@ -169,6 +195,20 @@ fn do_detect(image: &str) -> ExitCode {
     }
     println!("{}", detect_filesystem(&b));
     ExitCode::SUCCESS
+}
+
+struct CliProgress;
+
+impl ProgressSink for CliProgress {
+    fn on_progress(&mut self, p: Progress) {
+        if p.stage == "imaging" {
+            print!("\r{}/{} bytes, {} bad bytes", p.done, p.total, p.bad_bytes);
+        } else if p.total > 0 {
+            print!("\r{}: {}/{}", p.stage, p.done, p.total);
+        }
+        use std::io::Write as _;
+        let _ = std::io::stdout().flush();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -206,10 +246,15 @@ fn scan_with_session(
             if let Err(e) = check_not_source(sources, path, kind) {
                 return fail(&e);
             }
-            let list = match scan_results(dev) {
-                Ok(l) => l,
-                Err(e) => return fail(&e),
-            };
+            let token = cli_token();
+            let list =
+                match scan_results_with_control(dev, &mut Control::new(&token, &mut CliProgress)) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        note_if_cancelled(&token);
+                        return fail(&e);
+                    }
+                };
             let Some(fs) = session_fs_kind(dev) else {
                 return fail("unknown filesystem (run detect on the image)");
             };
@@ -325,20 +370,22 @@ fn ntfs_recover(
     path: &str,
     deleted: bool,
     out: &mut dyn std::io::Write,
+    control: &mut Control<'_>,
 ) -> Result<u64, String> {
-    let table = ntfs_load_records(dev, bs).map_err(|e| format!("scan failed: {e}"))?;
+    let table = mdrs_engine::ntfs_scan::load_records_with_control(dev, bs, control)
+        .map_err(|e| format!("scan failed: {e}"))?;
     let (idx, stream) = ntfs_locate_stream_path(&table, path)
         .ok_or_else(|| "path not found in scan (use the exact path from scan)".to_string())?;
     let res = if stream.is_empty() {
         if deleted {
-            ntfs_recover_deleted(dev, bs, &table, idx, out)
+            ntfs_recover_deleted_with(dev, bs, &table, idx, out, control)
         } else {
-            ntfs_recover_live(dev, bs, &table, idx, out)
+            ntfs_recover_live_with(dev, bs, &table, idx, out, control)
         }
     } else if deleted {
-        ntfs_recover_deleted_named(dev, bs, &table, idx, &stream, out)
+        ntfs_recover_deleted_named_with(dev, bs, &table, idx, &stream, out, control)
     } else {
-        ntfs_recover_live_named(dev, bs, &table, idx, &stream, out)
+        ntfs_recover_live_named_with(dev, bs, &table, idx, &stream, out, control)
     };
     res.map_err(|e| e.to_string())
 }
@@ -351,67 +398,96 @@ fn scan_for_target(dev: &dyn ReadOnlyDevice, target: &Target) -> Result<Vec<Scan
     }
 }
 
-fn recover_entry(
-    dev: &dyn ReadOnlyDevice,
-    target: &Target,
-    path: &str,
-    out_dir: &Path,
-    out_name: &OsStr,
-    out_display: &str,
-) -> Result<(), String> {
-    let list = scan_for_target(dev, target)?;
-    recover_with_list(dev, target, path, out_dir, out_name, out_display, &list)
+struct RecoverCtx<'a> {
+    path: &'a str,
+    out_dir: &'a Path,
+    out_name: &'a OsStr,
+    out_display: &'a str,
+    list: &'a [ScanResult],
 }
 
-fn recover_with_list(
+fn recover_with_list_control(
     dev: &dyn ReadOnlyDevice,
     target: &Target,
-    path: &str,
-    out_dir: &Path,
-    out_name: &OsStr,
-    out_display: &str,
-    list: &[ScanResult],
+    ctx: &RecoverCtx<'_>,
+    control: &mut Control<'_>,
 ) -> Result<(), String> {
-    let entry = list
+    let entry = ctx
+        .list
         .iter()
-        .find(|r| r.path == path)
+        .find(|r| r.path == ctx.path)
         .ok_or_else(|| "path not found in scan (use the exact path from scan)".to_string())?;
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(out_dir.join(out_name))
+        .open(ctx.out_dir.join(ctx.out_name))
         .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
     let res: Result<u64, String> = match (target, entry.confidence) {
         (Target::Fat32(bs), Confidence::Live) => {
             let size = u32::try_from(entry.size)
                 .map_err(|_| "file size exceeds FAT32 4 GiB limit".to_string())?;
-            recover_live(dev, bs, entry.first_cluster, size, &mut f).map_err(|e| e.to_string())
+            mdrs_engine::fat32_recover::recover_live_with_control(
+                dev,
+                bs,
+                entry.first_cluster,
+                size,
+                &mut f,
+                control,
+            )
+            .map_err(|e| e.to_string())
         }
         (Target::Fat32(bs), Confidence::BestEffortGuess) => {
             let size = u32::try_from(entry.size)
                 .map_err(|_| "file size exceeds FAT32 4 GiB limit".to_string())?;
-            recover_deleted_contiguous_guess(dev, bs, entry.first_cluster, size, &mut f)
-                .map_err(|e| e.to_string())
+            mdrs_engine::fat32_recover::recover_deleted_with_control(
+                dev,
+                bs,
+                entry.first_cluster,
+                size,
+                &mut f,
+                control,
+            )
+            .map_err(|e| e.to_string())
         }
         (Target::ExFat(bs), Confidence::Live) => {
-            exfat_recover_live(dev, bs, entry.first_cluster, entry.size, &mut f)
-                .map_err(|e| e.to_string())
+            mdrs_engine::exfat_recover::recover_live_with_control(
+                dev,
+                bs,
+                entry.first_cluster,
+                entry.size,
+                &mut f,
+                control,
+            )
+            .map_err(|e| e.to_string())
         }
         (Target::ExFat(bs), Confidence::BestEffortGuess) => {
-            exfat_recover_deleted(dev, bs, entry.first_cluster, entry.size, &mut f)
-                .map_err(|e| e.to_string())
+            mdrs_engine::exfat_recover::recover_deleted_with_control(
+                dev,
+                bs,
+                entry.first_cluster,
+                entry.size,
+                &mut f,
+                control,
+            )
+            .map_err(|e| e.to_string())
         }
-        (Target::Ntfs(bs), Confidence::Live) => ntfs_recover(dev, bs, path, false, &mut f),
+        (Target::Ntfs(bs), Confidence::Live) => {
+            ntfs_recover(dev, bs, ctx.path, false, &mut f, control)
+        }
         (Target::Ntfs(bs), Confidence::BestEffortGuess) => {
-            ntfs_recover(dev, bs, path, true, &mut f)
+            ntfs_recover(dev, bs, ctx.path, true, &mut f, control)
         }
         (_, Confidence::Carved) => {
             Err("carved hits are recovered with 'carve <image> <offset> <out>'".to_string())
         }
     };
+    if control.token.is_cancelled() {
+        let _ = std::fs::remove_file(ctx.out_dir.join(ctx.out_name));
+        return Err("cancelled".to_string());
+    }
     match res {
         Ok(n) if n == entry.size => {
-            println!("wrote {n} bytes to {out_display}");
+            println!("wrote {n} bytes to {}", ctx.out_display);
             if entry.confidence == Confidence::BestEffortGuess {
                 match target {
                     Target::Ntfs(_) => println!(
@@ -430,7 +506,8 @@ fn recover_with_list(
 }
 
 fn print_carves(dev: &dyn ReadOnlyDevice) -> ExitCode {
-    match scan_carves(dev) {
+    let token = cli_token();
+    match scan_carves_with_control(dev, &mut Control::new(&token, &mut CliProgress)) {
         Ok(hits) => {
             for h in &hits {
                 println!(
@@ -443,7 +520,10 @@ fn print_carves(dev: &dyn ReadOnlyDevice) -> ExitCode {
             println!("{} carved hits", hits.len());
             ExitCode::SUCCESS
         }
-        Err(e) => fail(&format!("carve failed: {e}")),
+        Err(e) => {
+            note_if_cancelled(&token);
+            fail(&format!("carve failed: {e}"))
+        }
     }
 }
 
@@ -470,7 +550,9 @@ fn carve_extract_entry(
     out_name: &OsStr,
     out_display: &str,
 ) -> Result<(), String> {
-    let hits = scan_carves(dev).map_err(|e| format!("carve failed: {e}"))?;
+    let token = cli_token();
+    let hits = scan_carves_with_control(dev, &mut Control::new(&token, &mut CliProgress))
+        .map_err(|e| format!("carve failed: {e}"))?;
     let hit = hits
         .iter()
         .find(|h| h.offset == offset)
@@ -480,7 +562,21 @@ fn carve_extract_entry(
         .create_new(true)
         .open(out_dir.join(out_name))
         .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
-    let n = extract_carve(dev, hit, &mut f).map_err(|e| format!("carve failed: {e}"))?;
+    let n = match extract_carve_with_control(
+        dev,
+        hit,
+        &mut f,
+        &mut Control::new(&token, &mut NoopSink),
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            if token.is_cancelled() {
+                let _ = std::fs::remove_file(out_dir.join(out_name));
+                return Err("cancelled".to_string());
+            }
+            return Err(format!("carve failed: {e}"));
+        }
+    };
     println!("wrote {n} bytes to {out_display}");
     println!(
         "NOTE: carved file, signature-based recovery, NOT verified. Check the content yourself."
@@ -570,11 +666,13 @@ fn session_entry_result(
     dev: &dyn ReadOnlyDevice,
     target: &Target,
     session: &Session,
-    path: &str,
-    out_dir: &Path,
-    out_name: &OsStr,
-    out_display: &str,
+    ctx: &RecoverCtx<'_>,
+    control: &mut Control<'_>,
 ) -> Result<(), String> {
+    let path = ctx.path;
+    let out_dir = ctx.out_dir;
+    let out_name = ctx.out_name;
+    let out_display = ctx.out_display;
     let entry = session
         .entries
         .iter()
@@ -594,7 +692,16 @@ fn session_entry_result(
             .create_new(true)
             .open(out_dir.join(out_name))
             .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
-        let n = extract_carve(dev, &hit, &mut f).map_err(|e| format!("recover failed: {e}"))?;
+        let n = match extract_carve_with_control(dev, &hit, &mut f, control) {
+            Ok(n) => n,
+            Err(e) => {
+                if control.token.is_cancelled() {
+                    let _ = std::fs::remove_file(out_dir.join(out_name));
+                    return Err("cancelled".to_string());
+                }
+                return Err(format!("recover failed: {e}"));
+            }
+        };
         if n != entry.size {
             return Err(format!("size mismatch: wrote {n}, expected {}", entry.size));
         }
@@ -620,7 +727,18 @@ fn session_entry_result(
         is_deleted: entry.is_deleted,
         confidence: entry.confidence,
     };
-    recover_with_list(dev, target, path, out_dir, out_name, out_display, &[sr])
+    recover_with_list_control(
+        dev,
+        target,
+        &RecoverCtx {
+            path,
+            out_dir,
+            out_name,
+            out_display,
+            list: &[sr],
+        },
+        control,
+    )
 }
 
 fn write_report_for(
@@ -651,15 +769,22 @@ fn write_report_for(
     .map_err(|e| format!("report failed: {e}"))
 }
 
+struct RecoverFlowCtx<'a> {
+    path: &'a str,
+    out_path: &'a str,
+}
+
 fn recover_flow(
     dev: &dyn ReadOnlyDevice,
     target: &Target,
-    path: &str,
-    out_path: &str,
+    flow: &RecoverFlowCtx<'_>,
     sources: &[PathBuf],
     kind: &str,
     flags: RecoverFlags,
+    control: &mut Control<'_>,
 ) -> ExitCode {
+    let path = flow.path;
+    let out_path = flow.out_path;
     let (out_dir, out_name) = match output_dest(out_path) {
         Ok(x) => x,
         Err(e) => return fail(&e),
@@ -696,8 +821,34 @@ fn recover_flow(
 
     // Determine the entry (for dispatch + report) and run the recovery.
     let result: Result<(), String> = match &session {
-        Some(sess) => session_entry_result(dev, target, sess, path, &out_dir, &out_name, out_path),
-        None => recover_entry(dev, target, path, &out_dir, &out_name, out_path),
+        Some(sess) => session_entry_result(
+            dev,
+            target,
+            sess,
+            &RecoverCtx {
+                path,
+                out_dir: &out_dir,
+                out_name: &out_name,
+                out_display: out_path,
+                list: &[],
+            },
+            control,
+        ),
+        None => recover_with_list_control(
+            dev,
+            target,
+            &RecoverCtx {
+                path,
+                out_dir: &out_dir,
+                out_name: &out_name,
+                out_display: out_path,
+                list: &match scan_for_target(dev, target) {
+                    Ok(l) => l,
+                    Err(e) => return fail(&e),
+                },
+            },
+            control,
+        ),
     };
     // Confidence for the report: session/scan entry when found.
     let confidence = match &session {
@@ -713,9 +864,13 @@ fn recover_flow(
             .unwrap_or(Confidence::BestEffortGuess),
     };
     if let Some(report_path) = &flags.report {
-        let report_err = match &result {
-            Ok(()) => None,
-            Err(e) => Some(e.clone()),
+        let report_err = if control.token.is_cancelled() {
+            Some("CANCELLED".to_string())
+        } else {
+            match &result {
+                Ok(()) => None,
+                Err(e) => Some(e.clone()),
+            }
         };
         if let Err(e) = write_report_for(
             report_path,
@@ -726,6 +881,9 @@ fn recover_flow(
         ) {
             return fail(&e);
         }
+    }
+    if control.token.is_cancelled() {
+        note_if_cancelled(control.token);
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -757,11 +915,11 @@ fn do_recover(image: &str, path: &str, out_path: &str, rest: &[String]) -> ExitC
     recover_flow(
         &dev,
         &target,
-        path,
-        out_path,
+        &RecoverFlowCtx { path, out_path },
         std::slice::from_ref(&src),
         "image",
         flags,
+        &mut Control::new(&cli_token(), &mut CliProgress),
     )
 }
 
@@ -777,11 +935,11 @@ fn do_recover_device(id: &str, path: &str, out_path: &str, rest: &[String]) -> E
     recover_flow(
         dev.as_ref(),
         &target,
-        path,
-        out_path,
+        &RecoverFlowCtx { path, out_path },
         &sources,
         "device",
         flags,
+        &mut Control::new(&cli_token(), &mut CliProgress),
     )
 }
 
@@ -965,11 +1123,15 @@ fn do_image(args: &[String]) -> ExitCode {
         ..ImageOpts::default()
     };
     let sector_size = opts.sector_size;
-    use std::io::Write as _;
-    let report = image_device(dev.as_ref(), &mut file, &mut map, &opts, &mut |p| {
-        print!("\r{}/{} bytes, {} bad bytes", p.done, p.total, p.bad_bytes);
-        let _ = std::io::stdout().flush();
-    });
+    let token = cli_token();
+    let report = image_device(
+        dev.as_ref(),
+        &mut file,
+        &mut map,
+        &opts,
+        &token,
+        &mut CliProgress,
+    );
     println!();
     match report {
         Ok(report) => {
@@ -986,7 +1148,10 @@ fn do_image(args: &[String]) -> ExitCode {
             println!("{}", image_verdict(report.bad_bytes, sector_size));
             ExitCode::SUCCESS
         }
-        Err(e) => fail(&format!("imaging failed: {e}")),
+        Err(e) => {
+            note_if_cancelled(&token);
+            fail(&format!("imaging failed: {e}"))
+        }
     }
 }
 
@@ -1230,11 +1395,35 @@ mod tests {
         let name =
             std::ffi::OsString::from(format!("mdrs-recover-entry-{}-out.bin", std::process::id()));
         let _ = std::fs::remove_file(out_dir.join(&name));
-        recover_entry(&img, &target, "/LIVE.TXT", &out_dir, &name, "test-out").unwrap();
+        let list = scan_for_target(&img, &target).unwrap();
+        recover_with_list_control(
+            &img,
+            &target,
+            &RecoverCtx {
+                path: "/LIVE.TXT",
+                out_dir: &out_dir,
+                out_name: &name,
+                out_display: "test-out",
+                list: &list,
+            },
+            &mut Control::new(&CancelToken::new(), &mut NoopSink),
+        )
+        .unwrap();
         let got = std::fs::read(out_dir.join(&name)).unwrap();
         assert_eq!(got, b"hello");
-        let err =
-            recover_entry(&img, &target, "/LIVE.TXT", &out_dir, &name, "test-out").unwrap_err();
+        let err = recover_with_list_control(
+            &img,
+            &target,
+            &RecoverCtx {
+                path: "/LIVE.TXT",
+                out_dir: &out_dir,
+                out_name: &name,
+                out_display: "test-out",
+                list: &list,
+            },
+            &mut Control::new(&CancelToken::new(), &mut NoopSink),
+        )
+        .unwrap_err();
         assert!(err.contains("must not exist"), "{err}");
         std::fs::remove_file(out_dir.join(&name)).ok();
     }
@@ -1248,7 +1437,60 @@ mod tests {
             "mdrs-recover-missing-{}-out.bin",
             std::process::id()
         ));
-        let err = recover_entry(&img, &target, "/NOPE.TXT", &out_dir, &name, "x").unwrap_err();
+        let list = scan_for_target(&img, &target).unwrap();
+        let err = recover_with_list_control(
+            &img,
+            &target,
+            &RecoverCtx {
+                path: "/NOPE.TXT",
+                out_dir: &out_dir,
+                out_name: &name,
+                out_display: "x",
+                list: &list,
+            },
+            &mut Control::new(&CancelToken::new(), &mut NoopSink),
+        )
+        .unwrap_err();
         assert!(err.contains("path not found"), "{err}");
+    }
+
+    #[test]
+    fn cancelled_recover_removes_partial_and_reports_cancelled() {
+        let img_bytes = fat32_image_with_file();
+        let dev = MemoryDevice::new(img_bytes.clone());
+        let target = fat32_target(&img_bytes);
+        let out_dir = std::env::temp_dir();
+        let name =
+            std::ffi::OsString::from(format!("mdrs-cancel-out-{}-out.bin", std::process::id()));
+        let out_path = out_dir.join(&name);
+        let _ = std::fs::remove_file(&out_path);
+        let report_path = out_dir.join(format!("mdrs-cancel-report-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&report_path);
+        let token = CancelToken::new();
+        token.cancel();
+        let flags = RecoverFlags {
+            session: None,
+            report: Some(report_path.display().to_string()),
+        };
+        let code = recover_flow(
+            &dev,
+            &target,
+            &RecoverFlowCtx {
+                path: "/LIVE.TXT",
+                out_path: out_path.to_str().unwrap(),
+            },
+            &[out_dir.join("source.img")],
+            "image",
+            flags,
+            &mut Control::new(&token, &mut NoopSink),
+        );
+        assert_ne!(code, ExitCode::SUCCESS);
+        assert!(
+            !out_path.exists(),
+            "partial output must be removed on cancel"
+        );
+        let report = std::fs::read_to_string(&report_path).unwrap();
+        assert!(report.contains("CANCELLED"), "{report}");
+        std::fs::remove_file(&report_path).ok();
     }
 }
