@@ -276,6 +276,46 @@ mod tests {
     }
 
     #[test]
+    fn small_stack_thread_survives_hash_and_append() {
+        // Regression guard for the Windows 1 MiB stack overflow: both
+        // operations must fit a 512 KiB thread stack (all large buffers
+        // heap-allocated). A stack-resident 1 MiB buffer aborts here.
+        let data_path = tmp("smallstack-data");
+        let report_path = tmp("smallstack-report");
+        let payload = vec![0x5Au8; (2 << 20) + 123];
+        std::fs::write(&data_path, &payload).unwrap();
+        let _ = std::fs::remove_file(&report_path);
+        let data_path2 = data_path.clone();
+        let report_path2 = report_path.clone();
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || -> Result<String, String> {
+                let digest = sha256_of_file(&data_path2).map_err(|e| e.to_string())?;
+                append_report(
+                    &report_path2,
+                    &ReportEntry {
+                        source_path: "/BIG.BIN".into(),
+                        output_path: "/out/big.bin".into(),
+                        size: payload.len() as u64,
+                        sha256: digest.clone(),
+                        label: confidence_label(Confidence::Live),
+                        error: None,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(digest)
+            })
+            .expect("spawn small-stack thread");
+        let digest = handle.join().expect("small-stack thread panicked").unwrap();
+        assert_eq!(digest.len(), 64);
+        let text = std::fs::read_to_string(&report_path).unwrap();
+        assert!(text.contains(&digest), "{text}");
+        assert!(text.contains("\tLIVE\t"), "{text}");
+        std::fs::remove_file(&data_path).ok();
+        std::fs::remove_file(&report_path).ok();
+    }
+
+    #[test]
     fn carved_label_never_verified_wording() {
         assert_eq!(confidence_label(Confidence::Carved), "CARVED UNVERIFIED");
         assert_eq!(
