@@ -118,3 +118,7 @@
   and names rely on the directory-set checksum alone
 - UI (Tauri/React), licensing, installer, SBOM, legal review
 - Coverage-guided fuzzing (cargo-fuzz) beyond the in-tree deterministic corpus
+
+## CI (GitHub Actions)
+- linux + windows-latest jobs pass (commit d59e99c): fmt, clippy, tests, MSVC build
+- Windows physical-device access and real-hardware testing: NOT done
