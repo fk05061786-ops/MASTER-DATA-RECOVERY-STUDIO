@@ -12,6 +12,9 @@ always reported best-effort/unverified — never treat them as verified.
 Compressed/encrypted data is not supported. Files reachable only through a
 directory index ($I30) are also listed; deleted ones stay unverified.
 Named $DATA streams are listed and recovered with `path:stream` syntax.
+`image` copies a whole image/device read-only to a new file with a resumable
+bad-sector map (unreadable sectors zero-filled and recorded); completion is
+only claimed after size + SHA-256 verification of the good ranges.
 `carve` deep-scans a whole image/device for PNG/JPEG/PDF signatures and extracts
 hits by offset; carved output is signature-based and always unverified (false
 positives and truncated fragmented files are possible). exFAT `scan` verifies
@@ -21,7 +24,7 @@ best-effort, never Live).
 Crates: `ports` (read-only device + discovery), `engine` (FAT32 incl. long file names,
 filesystem detection, exFAT boot sector + directory entries + FAT chain walk + directory scan
 + content recovery, NTFS boot sector + MFT record parsing + directory scan + content recovery (resident + non-resident runlists)), `cli`
-(list/detect/scan/recover/carve).
+(list/detect/scan/recover/carve/image).
 
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets -- -D warnings
@@ -35,6 +38,8 @@ filesystem detection, exFAT boot sector + directory entries + FAT chain walk + d
     cargo run -p mdrs-cli -- carve <image>
     cargo run -p mdrs-cli -- carve <image> <offset-from-list> <output-file>
     cargo run -p mdrs-cli -- carve --device <id-from-list> <offset-from-list> <output-file>
+    cargo run -p mdrs-cli -- image <source-image-or-device> <output.img> [--map <file>]
+    cargo run -p mdrs-cli -- image --device <id-from-list> <output.img> [--map <file>]
 
 CI: `.github/workflows/ci.yml` runs fmt, clippy `-D warnings`, and
 `cargo test --workspace` on Linux, plus a windows-msvc compile check there and

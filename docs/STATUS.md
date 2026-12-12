@@ -1,4 +1,4 @@
-# Status (milestone M4 in progress; FAT32 + exFAT + NTFS recovery incl. extension records + carving)
+# Status (milestone M6 in progress; FAT32 + exFAT + NTFS recovery incl. extension records + carving + disk imaging)
 
 ## Verified (Linux ARM / Termux)
 - M1: FAT32 boot sector, directory entries, long file names (LFN), cluster chains, recursive scan
@@ -82,7 +82,14 @@
   BestEffortGuess, never Live; seeded in-tree fuzz corpus (fixed xorshift seeds)
   drives all boot/record/dir parsers, scan entrypoints and the carver asserting
   no-panic on garbage
-- 216 engine + 25 ports + 6 engine E2E + 5 fuzz corpus + 12 CLI unit + 20 CLI binary tests (284 total),
+- M6 Step 1: disk imaging — `imaging::image_device` copies a read-only source in
+  1 MiB blocks with bounded per-sector retries, zero-fills unreadable sectors and
+  records them in a resumable plain-text map (`offset length good|bad`, saved per
+  block atomically); resume continues from the first unfinished range; success is
+  reported only after output size and SHA-256 of all good ranges verify against
+  the source; CLI `image <source> <output.img> [--map <file>]` (file or
+  `--device`) prints totals, bad-sector count and a COMPLETE verdict
+- 226 engine + 25 ports + 6 engine E2E + 5 fuzz corpus + 12 CLI unit + 24 CLI binary tests (298 total),
   clippy -D warnings, fmt clean
 - Windows-compatible `FileDevice::read_at` (cfg-gated unix/windows paths)
 - `cargo check --workspace --target x86_64-pc-windows-msvc` passes locally

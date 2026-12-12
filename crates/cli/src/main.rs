@@ -8,6 +8,7 @@ use mdrs_engine::fat32::{parse_boot_sector, Fat32BootSector};
 use mdrs_engine::fat32_recover::{recover_deleted_contiguous_guess, recover_live};
 use mdrs_engine::fat32_scan::{scan, Confidence};
 use mdrs_engine::fs_detect::{detect_filesystem, FilesystemKind};
+use mdrs_engine::imaging::{image_device, ImageMap, ImageOpts};
 use mdrs_engine::ntfs::{parse_boot_sector as parse_ntfs_boot_sector, NtfsBootSector};
 use mdrs_engine::ntfs_recover::{
     recover_deleted_resolved as ntfs_recover_deleted,
@@ -513,6 +514,160 @@ fn do_list() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn image_verdict(bad_bytes: u64, sector_size: u64) -> String {
+    if bad_bytes == 0 {
+        "COMPLETE".to_string()
+    } else {
+        format!(
+            "COMPLETE WITH {} BAD SECTORS",
+            bad_bytes.div_ceil(sector_size)
+        )
+    }
+}
+
+fn do_image(args: &[String]) -> ExitCode {
+    // Forms: image <source-image-or-device-id> <output.img> [--map <file>]
+    //        image --device <id> <output.img> [--map <file>]
+    let usage = || {
+        fail(
+            "usage:\n  mdrs-cli image <source-image-or-device> <output.img> [--map <file>]\n  mdrs-cli image --device <id-from-list> <output.img> [--map <file>]",
+        )
+    };
+    let (device_id, out_path): (Option<String>, String) =
+        if args.first().map(String::as_str) == Some("--device") {
+            if args.len() < 3 {
+                return usage();
+            }
+            (Some(args[1].clone()), args[2].clone())
+        } else {
+            if args.len() < 2 {
+                return usage();
+            }
+            (None, args[1].clone())
+        };
+    // Optional --map <file> after the positional output already consumed
+    // above (args layout differs by form, so re-derive it directly).
+    let rest: &[String] = if device_id.is_some() {
+        &args[3.min(args.len())..]
+    } else {
+        &args[2.min(args.len())..]
+    };
+    let map_explicit: Option<String> = if rest.is_empty() {
+        None
+    } else if rest.len() == 2 && rest[0] == "--map" {
+        Some(rest[1].clone())
+    } else {
+        return usage();
+    };
+    let map_path = PathBuf::from(map_explicit.unwrap_or_else(|| format!("{out_path}.map")));
+
+    // Resolve the source read-only (image file, or device discovery).
+    let (dev, sources, source_kind): (Box<dyn ReadOnlyDevice>, Vec<PathBuf>, &str) =
+        if let Some(id) = &device_id {
+            match open_device_raw(id) {
+                Ok((d, srcs)) => (d, srcs, "device"),
+                Err(e) => return fail(&e),
+            }
+        } else {
+            let src = &args[0];
+            if Path::new(src).exists() {
+                let canon = match std::fs::canonicalize(src) {
+                    Ok(p) => p,
+                    Err(e) => return fail(&format!("cannot resolve image: {e}")),
+                };
+                match FileDevice::open(Path::new(src)) {
+                    Ok(d) => (Box::new(d), vec![canon], "image"),
+                    Err(e) => return fail(&format!("cannot open image: {e}")),
+                }
+            } else {
+                // Not an existing path: treat as a discovery device id.
+                match open_device_raw(src) {
+                    Ok((d, srcs)) => (d, srcs, "device"),
+                    Err(e) => {
+                        return fail(&format!(
+                            "cannot open source '{src}' as image or device: {e}"
+                        ))
+                    }
+                }
+            }
+        };
+
+    let (out_dir, out_name) = match output_dest(&out_path) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    if let Err(e) = ensure_no_conflict(&sources, &out_dir, &out_name, source_kind) {
+        return fail(&e);
+    }
+    // The map file must not collide with the source either.
+    let map_dest = match output_dest(&map_path.to_string_lossy()) {
+        Ok(x) => x,
+        Err(e) => return fail(&e),
+    };
+    if let Err(e) = ensure_no_conflict(&sources, &map_dest.0, &map_dest.1, source_kind) {
+        return fail(&e);
+    }
+
+    let out_exists = Path::new(&out_path).exists();
+    let map_exists = map_path.exists();
+    if out_exists && !map_exists {
+        return fail(
+            "output image exists without a map file; refusing (remove the image or pass --map to an existing image+map pair)",
+        );
+    }
+    if map_exists && !out_exists {
+        return fail("map file exists without an image; refusing");
+    }
+    let mut file = match if out_exists {
+        OpenOptions::new().read(true).write(true).open(&out_path)
+    } else {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+    } {
+        Ok(f) => f,
+        Err(e) => return fail(&format!("cannot create output (it must not exist): {e}")),
+    };
+    let mut map = if map_exists {
+        match ImageMap::load(&map_path) {
+            Ok(m) => m,
+            Err(e) => return fail(&format!("cannot load map: {e}")),
+        }
+    } else {
+        ImageMap::new()
+    };
+    let opts = ImageOpts {
+        map_path: Some(map_path.clone()),
+        ..ImageOpts::default()
+    };
+    let sector_size = opts.sector_size;
+    use std::io::Write as _;
+    let report = image_device(dev.as_ref(), &mut file, &mut map, &opts, &mut |p| {
+        print!("\r{}/{} bytes, {} bad bytes", p.done, p.total, p.bad_bytes);
+        let _ = std::io::stdout().flush();
+    });
+    println!();
+    match report {
+        Ok(report) => {
+            if report.resumed_from > 0 {
+                println!("resumed from byte {}", report.resumed_from);
+            }
+            println!("total: {} bytes", report.total);
+            println!(
+                "bad sectors: {} ({} bytes in {} ranges)",
+                report.bad_bytes.div_ceil(sector_size),
+                report.bad_bytes,
+                report.bad_ranges.len()
+            );
+            println!("{}", image_verdict(report.bad_bytes, sector_size));
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&format!("imaging failed: {e}")),
+    }
+}
+
 fn main() -> ExitCode {
     let a: Vec<String> = std::env::args().collect();
     match (a.get(1).map(String::as_str), a.len()) {
@@ -526,9 +681,10 @@ fn main() -> ExitCode {
         (Some("carve"), 4) if a[2] == "--device" => do_carve_device(&a[3]),
         (Some("carve"), 5) => do_carve_extract(&a[2], &a[3], &a[4]),
         (Some("carve"), 6) if a[2] == "--device" => do_carve_extract_device(&a[3], &a[4], &a[5]),
+        (Some("image"), _) => do_image(&a[2..]),
         _ => {
             eprintln!(
-                "usage:\n  mdrs-cli list\n  mdrs-cli detect <image>\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file>\n  mdrs-cli carve <image>\n  mdrs-cli carve <image> <offset-from-list> <output-file>\n  mdrs-cli carve --device <id-from-list>\n  mdrs-cli carve --device <id-from-list> <offset-from-list> <output-file>"
+                "usage:\n  mdrs-cli list\n  mdrs-cli detect <image>\n  mdrs-cli scan <image>\n  mdrs-cli scan --device <id-from-list>\n  mdrs-cli recover <image> <path-from-scan> <output-file>\n  mdrs-cli recover --device <id-from-list> <path-from-scan> <output-file>\n  mdrs-cli carve <image>\n  mdrs-cli carve <image> <offset-from-list> <output-file>\n  mdrs-cli carve --device <id-from-list>\n  mdrs-cli carve --device <id-from-list> <offset-from-list> <output-file>\n  mdrs-cli image <source-image-or-device> <output.img> [--map <file>]\n  mdrs-cli image --device <id-from-list> <output.img> [--map <file>]"
             );
             ExitCode::from(2)
         }
