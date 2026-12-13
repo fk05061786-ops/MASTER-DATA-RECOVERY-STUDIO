@@ -21,6 +21,23 @@ jobs:
       - name: Windows target compile check (compile-only)
         run: cargo check --workspace --target x86_64-pc-windows-msvc
 
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        working-directory: ui
+        run: npm ci
+      - name: Type check
+        working-directory: ui
+        run: npx tsc --noEmit
+      - name: Build
+        working-directory: ui
+        run: npm run build
+
   windows:
     runs-on: windows-latest
     steps:

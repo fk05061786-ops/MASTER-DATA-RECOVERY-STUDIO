@@ -145,3 +145,6 @@
 ## CI (GitHub Actions)
 - linux + windows-latest jobs pass (commit d59e99c): fmt, clippy, tests, MSVC build
 - Windows physical-device access and real-hardware testing: NOT done
+
+## M8: Legal / Licensing
+- `caniuse-lite` (transitive via Vite/React toolchain) is **CC-BY-4.0** — attribution required in `NOTICE` file (not yet added).
