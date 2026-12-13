@@ -177,6 +177,45 @@ pub struct SessionInfoResult {
     pub deleted: usize,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSessionRequest {
+    pub image_path: Option<String>,
+    pub device_id: Option<String>,
+    pub session_path: String,
+    pub operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSessionResult {
+    pub filesystem: String,
+    pub entry_count: usize,
+    pub source_size: u64,
+    pub session_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionRequest {
+    pub image_path: Option<String>,
+    pub device_id: Option<String>,
+    pub session_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionResult {
+    pub filesystem: String,
+    pub source_size: u64,
+    pub entry_count: usize,
+    pub live: usize,
+    pub best_effort: usize,
+    pub carved: usize,
+    pub deleted: usize,
+    pub verified: bool,
+}
+
 #[derive(Default)]
 pub struct AppState {
     tokens: Mutex<HashMap<String, CancelToken>>,
@@ -333,45 +372,52 @@ fn to_scan_entries(entries: Vec<EngineScanResult>) -> Vec<ScanEntryInfo> {
         .collect()
 }
 
-fn scan_read_only(
+fn scan_raw(
     dev: &dyn ReadOnlyDevice,
     control: &mut Control<'_>,
-) -> Result<ScanResultInfo, String> {
+) -> Result<(FilesystemKind, Vec<EngineScanResult>), String> {
     let mut boot = [0u8; 512];
     dev.read_at(0, &mut boot)
         .map_err(|e| format!("cannot read boot sector: {e}"))?;
-    let (filesystem, entries) = match detect_filesystem(&boot) {
+    match detect_filesystem(&boot) {
         FilesystemKind::Fat32 => {
             let bs = mdrs_engine::fat32::parse_boot_sector(dev)
                 .map_err(|e| format!("not a valid FAT32 volume: {e}"))?;
-            (
-                "fat32",
+            Ok((
+                FilesystemKind::Fat32,
                 mdrs_engine::fat32_scan::scan_with_control(dev, &bs, control)
                     .map_err(|e| format!("scan failed: {e}"))?,
-            )
+            ))
         }
         FilesystemKind::ExFat => {
             let bs = mdrs_engine::exfat::parse_boot_sector(dev)
                 .map_err(|e| format!("not a valid exFAT volume: {e}"))?;
-            (
-                "exfat",
+            Ok((
+                FilesystemKind::ExFat,
                 mdrs_engine::exfat_scan::scan_with_control(dev, &bs, control)
                     .map_err(|e| format!("scan failed: {e}"))?,
-            )
+            ))
         }
         FilesystemKind::Ntfs => {
             mdrs_engine::ntfs::parse_boot_sector(dev)
                 .map_err(|e| format!("not a valid NTFS volume: {e}"))?;
-            (
-                "ntfs",
+            Ok((
+                FilesystemKind::Ntfs,
                 mdrs_engine::ntfs_scan::scan_with_control(dev, control)
                     .map_err(|e| format!("scan failed: {e}"))?,
-            )
+            ))
         }
-        FilesystemKind::Unknown => return Err("unknown filesystem".into()),
-    };
+        FilesystemKind::Unknown => Err("unknown filesystem".into()),
+    }
+}
+
+fn scan_read_only(
+    dev: &dyn ReadOnlyDevice,
+    control: &mut Control<'_>,
+) -> Result<ScanResultInfo, String> {
+    let (kind, entries) = scan_raw(dev, control)?;
     Ok(ScanResultInfo {
-        filesystem: filesystem.to_string(),
+        filesystem: kind.to_string(),
         entries: to_scan_entries(entries),
     })
 }
@@ -1109,6 +1155,109 @@ fn session_info(request: SessionInfoRequest) -> Result<SessionInfoResult, String
     Ok(make_session_info(&session))
 }
 
+fn check_not_source(sources: &[PathBuf], path: &str, kind: &str) -> Result<PathBuf, String> {
+    let (dir, name) = output_dest(path)?;
+    ensure_no_conflict(sources, &dir, &name, kind)?;
+    Ok(dir.join(&name))
+}
+
+fn session_fs_kind(dev: &dyn ReadOnlyDevice) -> Option<mdrs_engine::session::SessionFs> {
+    let mut boot = [0u8; 512];
+    dev.read_at(0, &mut boot).ok()?;
+    match detect_filesystem(&boot) {
+        FilesystemKind::Fat32 => Some(mdrs_engine::session::SessionFs::Fat32),
+        FilesystemKind::ExFat => Some(mdrs_engine::session::SessionFs::ExFat),
+        FilesystemKind::Ntfs => Some(mdrs_engine::session::SessionFs::Ntfs),
+        FilesystemKind::Unknown => None,
+    }
+}
+
+fn save_session_blocking(
+    request: SaveSessionRequest,
+    token: &CancelToken,
+    sink: &mut dyn ProgressSink,
+) -> Result<SaveSessionResult, String> {
+    let session_path = sanitize(&request.session_path, 4096);
+    if session_path.is_empty() {
+        return Err("save_session needs a session path".into());
+    }
+    let (dev, sources, kind) = open_source(request.image_path, request.device_id, "save_session")?;
+    let session_file = check_not_source(&sources, &session_path, kind)?;
+    let mut control = Control::new(token, sink);
+    let (detected, entries) = scan_raw(dev.as_ref(), &mut control)?;
+    let Some(fs) = session_fs_kind(dev.as_ref()) else {
+        return Err("unknown filesystem (run detect on the image)".into());
+    };
+    let session = mdrs_engine::session::session_from_scan(dev.as_ref(), fs, &entries)
+        .map_err(|e| format!("session failed: {e}"))?;
+    mdrs_engine::session::save_session(&session_file, &session)
+        .map_err(|e| format!("cannot save session: {e}"))?;
+    Ok(SaveSessionResult {
+        filesystem: detected.to_string(),
+        entry_count: entries.len(),
+        source_size: session.source_size,
+        session_name: sanitize(
+            &session_file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            256,
+        ),
+    })
+}
+
+fn load_session_blocking(request: LoadSessionRequest) -> Result<LoadSessionResult, String> {
+    let session_path = sanitize(&request.session_path, 4096);
+    if session_path.is_empty() {
+        return Err("load_session needs a session path".into());
+    }
+    let (dev, sources, kind) = open_source(request.image_path, request.device_id, "load_session")?;
+    let session_file = check_not_source(&sources, &session_path, kind)?;
+    let session = mdrs_engine::session::load_session(&session_file)
+        .map_err(|e| format!("cannot load session: {e}"))?;
+    mdrs_engine::session::verify_source(dev.as_ref(), &session)
+        .map_err(|e| format!("session refused: {e}"))?;
+    let info = make_session_info(&session);
+    Ok(LoadSessionResult {
+        filesystem: info.filesystem,
+        source_size: info.source_size,
+        entry_count: info.entry_count,
+        live: info.live,
+        best_effort: info.best_effort,
+        carved: info.carved,
+        deleted: info.deleted,
+        verified: true,
+    })
+}
+
+#[tauri::command]
+async fn save_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: SaveSessionRequest,
+) -> Result<SaveSessionResult, String> {
+    let (operation_id, token) = begin_operation(&state, request.operation_id.clone());
+    let sink = TauriProgressSink {
+        app: app.clone(),
+        operation_id: operation_id.clone(),
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut sink = sink;
+        save_session_blocking(request, &token, &mut sink)
+    })
+    .await
+    .map_err(|e| format!("save_session task failed: {e}"))?;
+    state.unregister(&operation_id);
+    result
+}
+
+#[tauri::command]
+async fn load_session(request: LoadSessionRequest) -> Result<LoadSessionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || load_session_blocking(request))
+        .await
+        .map_err(|e| format!("load_session task failed: {e}"))?
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -1120,7 +1269,9 @@ pub fn run() {
             create_image,
             carve,
             extract_carve,
-            session_info
+            session_info,
+            save_session,
+            load_session
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1468,5 +1619,81 @@ mod tests {
             create_image_blocking(req, &token, &mut mdrs_engine::control::NoopSink).unwrap_err();
         std::fs::remove_file(&src).ok();
         assert!(err.contains("conflicts with the source image"), "{err}");
+    }
+
+    #[test]
+    fn save_session_refuses_source_collision() {
+        let token = CancelToken::new();
+        let src = std::env::temp_dir().join(format!("mdrs-sess-src-{}", std::process::id()));
+        std::fs::write(&src, b"placeholder image bytes").unwrap();
+        let req = SaveSessionRequest {
+            image_path: Some(src.to_string_lossy().into_owned()),
+            device_id: None,
+            session_path: src.to_string_lossy().into_owned(),
+            operation_id: None,
+        };
+        let err =
+            save_session_blocking(req, &token, &mut mdrs_engine::control::NoopSink).unwrap_err();
+        std::fs::remove_file(&src).ok();
+        assert!(err.contains("conflicts with the source image"), "{err}");
+    }
+
+    #[test]
+    fn save_session_unknown_filesystem_refused() {
+        let token = CancelToken::new();
+        let src = std::env::temp_dir().join(format!("mdrs-sess-junk-{}", std::process::id()));
+        std::fs::write(&src, b"definitely not a filesystem").unwrap();
+        let sess = {
+            let mut p = src.clone();
+            p.set_file_name("junk.session");
+            p.to_string_lossy().into_owned()
+        };
+        let req = SaveSessionRequest {
+            image_path: Some(src.to_string_lossy().into_owned()),
+            device_id: None,
+            session_path: sess,
+            operation_id: None,
+        };
+        let err =
+            save_session_blocking(req, &token, &mut mdrs_engine::control::NoopSink).unwrap_err();
+        std::fs::remove_file(&src).ok();
+        assert!(err.contains("unknown filesystem"), "{err}");
+    }
+
+    #[test]
+    fn session_round_trip_load_verifies_source() {
+        let tag = format!("mdrs-rt-{}", std::process::id());
+        let src = std::env::temp_dir().join(format!("{tag}.img"));
+        let other = std::env::temp_dir().join(format!("{tag}-other.img"));
+        let sess = std::env::temp_dir().join(format!("{tag}.session"));
+        std::fs::write(&src, vec![7u8; 2048]).unwrap();
+        std::fs::write(&other, vec![9u8; 4096]).unwrap();
+        let dev = FileDevice::open(&src).unwrap();
+        let session = mdrs_engine::session::session_from_scan(
+            &dev,
+            mdrs_engine::session::SessionFs::Fat32,
+            &[],
+        )
+        .unwrap();
+        mdrs_engine::session::save_session(&sess, &session).unwrap();
+        let req = LoadSessionRequest {
+            image_path: Some(src.to_string_lossy().into_owned()),
+            device_id: None,
+            session_path: sess.to_string_lossy().into_owned(),
+        };
+        let info = load_session_blocking(req).unwrap();
+        assert!(info.verified);
+        assert_eq!(info.entry_count, 0);
+        assert_eq!(info.source_size, 2048);
+        let req = LoadSessionRequest {
+            image_path: Some(other.to_string_lossy().into_owned()),
+            device_id: None,
+            session_path: sess.to_string_lossy().into_owned(),
+        };
+        let err = load_session_blocking(req).unwrap_err();
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&other).ok();
+        std::fs::remove_file(&sess).ok();
+        assert!(err.contains("session refused"), "{err}");
     }
 }

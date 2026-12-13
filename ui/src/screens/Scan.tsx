@@ -24,6 +24,13 @@ interface RecoverResult {
   outputName: string;
 }
 
+interface SaveSessionResult {
+  filesystem: string;
+  entryCount: number;
+  sourceSize: number;
+  sessionName: string;
+}
+
 interface ProgressEvent {
   operationId: string;
   stage: string;
@@ -51,6 +58,10 @@ export function Scan() {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [outputPath, setOutputPath] = useState("");
   const [reportPath, setReportPath] = useState("");
+  const [sessionPath, setSessionPath] = useState("");
+  const [savingSession, setSavingSession] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [sessionResult, setSessionResult] = useState<SaveSessionResult | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [recoverError, setRecoverError] = useState<string | null>(null);
   const [recoverResult, setRecoverResult] = useState<RecoverResult | null>(null);
@@ -141,6 +152,30 @@ export function Scan() {
     }
   }
 
+  async function runSaveSession() {
+    const operationId = newOperationId();
+    activeOperation.current = operationId;
+    setProgress(null);
+    setSavingSession(true);
+    setSessionError(null);
+    setSessionResult(null);
+    try {
+      const base =
+        source === "device"
+          ? { deviceId: deviceId || null, imagePath: null }
+          : { imagePath: imagePath || null, deviceId: null };
+      const res = await invoke<SaveSessionResult>("save_session", {
+        request: { ...base, sessionPath: sessionPath.trim(), operationId },
+      });
+      setSessionResult(res);
+    } catch (e) {
+      setSessionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (activeOperation.current === operationId) activeOperation.current = null;
+      setSavingSession(false);
+    }
+  }
+
   if (!isTauri) {
     return (
       <section>
@@ -197,16 +232,18 @@ export function Scan() {
       <button
         type="button"
         onClick={runScan}
-        disabled={running || recovering || (source === "device" ? !deviceId : !imagePath.trim())}
+        disabled={
+          running || recovering || savingSession || (source === "device" ? !deviceId : !imagePath.trim())
+        }
       >
         {running ? "Scanning…" : "Start scan"}
       </button>{" "}
-      {(running || recovering) && (
+      {(running || recovering || savingSession) && (
         <button type="button" onClick={cancelActive}>
           Cancel
         </button>
       )}
-      {(running || recovering) && progress && (
+      {(running || recovering || savingSession) && progress && (
         <p>
           {progress.stage}: {progress.done}
           {progress.total > 0
@@ -216,6 +253,36 @@ export function Scan() {
               )}%)`
             : ""}
           {progress.badBytes > 0 ? ` — bad bytes: ${progress.badBytes}` : ""}
+        </p>
+      )}
+      <h2>Save scan session</h2>
+      <p>
+        <input
+          type="text"
+          value={sessionPath}
+          onChange={(e) => setSessionPath(e.target.value)}
+          placeholder="Session file path (new file, not on the source)"
+          size={48}
+        />
+      </p>
+      <button
+        type="button"
+        onClick={runSaveSession}
+        disabled={
+          savingSession ||
+          running ||
+          recovering ||
+          !sessionPath.trim() ||
+          (source === "device" ? !deviceId : !imagePath.trim())
+        }
+      >
+        {savingSession ? "Saving…" : "Save session (rescans read-only)"}
+      </button>
+      {sessionError && <p className="error">Error: {sessionError}</p>}
+      {sessionResult && (
+        <p>
+          Saved {sessionResult.entryCount} entries ({sessionResult.filesystem}) to{" "}
+          {sessionResult.sessionName}
         </p>
       )}
       {error && <p className="error">Error: {error}</p>}
@@ -286,7 +353,7 @@ export function Scan() {
           <button
             type="button"
             onClick={runRecover}
-            disabled={recovering || running || !selectedPath || !outputPath.trim()}
+            disabled={recovering || running || savingSession || !selectedPath || !outputPath.trim()}
           >
             {recovering ? "Recovering…" : "Recover to destination"}
           </button>

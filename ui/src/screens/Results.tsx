@@ -13,12 +13,24 @@ interface SessionInfo {
   deleted: number;
 }
 
+interface LoadSessionResult extends SessionInfo {
+  verified: boolean;
+}
+
+type Source = "device" | "image";
+
 export function Results() {
-  const { isTauri } = useDevices();
+  const { devices, isTauri } = useDevices();
   const [sessionPath, setSessionPath] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<SessionInfo | null>(null);
+  const [source, setSource] = useState<Source>("device");
+  const [deviceId, setDeviceId] = useState("");
+  const [imagePath, setImagePath] = useState("");
+  const [verifying, setVerifying] = useState(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [verified, setVerified] = useState<LoadSessionResult | null>(null);
 
   async function loadSummary() {
     setLoading(true);
@@ -33,6 +45,26 @@ export function Results() {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function loadVerified() {
+    setVerifying(true);
+    setVerifyError(null);
+    setVerified(null);
+    try {
+      const base =
+        source === "device"
+          ? { deviceId: deviceId || null, imagePath: null }
+          : { imagePath: imagePath || null, deviceId: null };
+      const res = await invoke<LoadSessionResult>("load_session", {
+        request: { ...base, sessionPath: sessionPath.trim() },
+      });
+      setVerified(res);
+    } catch (e) {
+      setVerifyError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setVerifying(false);
     }
   }
 
@@ -70,6 +102,70 @@ export function Results() {
                 against any image or device here.
               </p>
             </>
+          )}
+          <h2>Load &amp; verify against source</h2>
+          <p>
+            Verifies the session belongs to the selected source (size + first-1MiB hash) before
+            trusting it.
+          </p>
+          <label>
+            <input
+              type="radio"
+              name="vsource"
+              checked={source === "device"}
+              onChange={() => setSource("device")}
+            />{" "}
+            Device
+          </label>{" "}
+          <label>
+            <input
+              type="radio"
+              name="vsource"
+              checked={source === "image"}
+              onChange={() => setSource("image")}
+            />{" "}
+            Image file
+          </label>
+          {source === "device" ? (
+            <p>
+              <select value={deviceId} onChange={(e) => setDeviceId(e.target.value)}>
+                <option value="">Select a device…</option>
+                {devices.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name} ({d.id})
+                  </option>
+                ))}
+              </select>
+            </p>
+          ) : (
+            <p>
+              <input
+                type="text"
+                value={imagePath}
+                onChange={(e) => setImagePath(e.target.value)}
+                placeholder="Path to source image (.img)"
+                size={48}
+              />
+            </p>
+          )}
+          <button
+            type="button"
+            onClick={loadVerified}
+            disabled={
+              verifying ||
+              !sessionPath.trim() ||
+              (source === "device" ? !deviceId : !imagePath.trim())
+            }
+          >
+            {verifying ? "Verifying…" : "Load & verify session"}
+          </button>
+          {verifyError && <p className="error">Error: {verifyError}</p>}
+          {verified && (
+            <p>
+              Source verified — {verified.entryCount} entries ({verified.filesystem}, live{" "}
+              {verified.live}, best-effort {verified.bestEffort}, carved {verified.carved},
+              deleted {verified.deleted})
+            </p>
           )}
         </>
       )}
