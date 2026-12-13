@@ -16,6 +16,13 @@ interface ScanResult {
   entries: ScanEntry[];
 }
 
+interface RecoverResult {
+  filesystem: string;
+  confidence: string;
+  bytesWritten: number;
+  outputName: string;
+}
+
 type Source = "device" | "image";
 
 export function Scan() {
@@ -26,11 +33,19 @@ export function Scan() {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ScanResult | null>(null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [outputPath, setOutputPath] = useState("");
+  const [recovering, setRecovering] = useState(false);
+  const [recoverError, setRecoverError] = useState<string | null>(null);
+  const [recoverResult, setRecoverResult] = useState<RecoverResult | null>(null);
 
   async function runScan() {
     setRunning(true);
     setError(null);
     setResult(null);
+    setSelectedPath(null);
+    setRecoverError(null);
+    setRecoverResult(null);
     try {
       const request =
         source === "device"
@@ -42,6 +57,27 @@ export function Scan() {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function runRecover() {
+    if (!selectedPath) return;
+    setRecovering(true);
+    setRecoverError(null);
+    setRecoverResult(null);
+    try {
+      const base =
+        source === "device"
+          ? { deviceId: deviceId || null, imagePath: null }
+          : { imagePath: imagePath || null, deviceId: null };
+      const res = await invoke<RecoverResult>("recover", {
+        request: { ...base, entryPath: selectedPath, outputPath: outputPath.trim() },
+      });
+      setRecoverResult(res);
+    } catch (e) {
+      setRecoverError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRecovering(false);
     }
   }
 
@@ -126,7 +162,13 @@ export function Scan() {
               </thead>
               <tbody>
                 {result.entries.map((e, i) => (
-                  <tr key={`${e.firstCluster}-${i}`}>
+                  <tr
+                    key={`${e.firstCluster}-${i}`}
+                    onClick={() => setSelectedPath(e.path)}
+                    style={
+                      e.path === selectedPath ? { outline: "2px solid #2563eb" } : undefined
+                    }
+                  >
                     <td>{e.path}</td>
                     <td>{formatBytes(e.sizeBytes)}</td>
                     <td>{e.firstCluster}</td>
@@ -141,6 +183,35 @@ export function Scan() {
             Deleted and carved entries are unverified guesses — never treat them as verified
             recovered data.
           </p>
+          <h2>Recover selected entry</h2>
+          <p>
+            Selected: {selectedPath ?? "(click a row above)"}. The output file must not exist
+            yet and must not be on the source image/device.
+          </p>
+          <p>
+            <input
+              type="text"
+              value={outputPath}
+              onChange={(e) => setOutputPath(e.target.value)}
+              placeholder="Destination file path (new file)"
+              size={48}
+            />
+          </p>
+          <button
+            type="button"
+            onClick={runRecover}
+            disabled={recovering || !selectedPath || !outputPath.trim()}
+          >
+            {recovering ? "Recovering…" : "Recover to destination"}
+          </button>
+          {recoverError && <p className="error">Error: {recoverError}</p>}
+          {recoverResult && (
+            <p>
+              Wrote {formatBytes(recoverResult.bytesWritten)} to {recoverResult.outputName} (
+              {recoverResult.filesystem}, {recoverResult.confidence}
+              {recoverResult.confidence === "Live" ? "" : " — UNVERIFIED"})
+            </p>
+          )}
         </>
       )}
     </section>
