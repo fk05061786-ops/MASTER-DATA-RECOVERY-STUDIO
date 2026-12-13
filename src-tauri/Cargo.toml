@@ -10,6 +10,7 @@ description = "Tauri 2 bridge for MASTER DATA RECOVERY STUDIO"
 [dependencies]
 tauri = { version = "2.13", default-features = false, features = ["wry"] }
 mdrs-ports = { path = "../crates/ports" }
+mdrs-engine = { path = "../crates/engine" }
 serde = { version = "1", features = ["derive"] }
 
 [build-dependencies]

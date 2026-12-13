@@ -5,8 +5,7 @@ joined with `cargo metadata` license fields. Standalone lockfile:
 `src-tauri/Cargo.lock`. Verify against upstream crates.io before release;
 this file is generated evidence, not legal advice.
 
-Windows-target packages: 225 unique (name+version).
-`mdrs-tauri`/`mdrs-ports` show UNKNOWN: own workspace crates, no license field set.
+Windows-target packages: 226 unique (name+version).
 
 ## Flagged (GPL/AGPL/LGPL)
 
@@ -99,6 +98,7 @@ Windows-target packages: 225 unique (name+version).
 | lock_api | 0.4.14 | MIT OR Apache-2.0 |
 | log | 0.4.35 | MIT OR Apache-2.0 |
 | markup5ever | 0.40.0 | MIT OR Apache-2.0 |
+| mdrs-engine | 0.1.0 | UNKNOWN |
 | mdrs-ports | 0.1.0 | UNKNOWN |
 | mdrs-tauri | 0.1.0 | UNKNOWN |
 | memchr | 2.8.4 | Unlicense OR MIT |
