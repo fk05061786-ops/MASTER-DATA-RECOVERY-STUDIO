@@ -5,6 +5,8 @@ import { Dashboard } from "./screens/Dashboard";
 import { Drives } from "./screens/Drives";
 import { Results } from "./screens/Results";
 import { Scan } from "./screens/Scan";
+import { Image } from "./screens/Image";
+import { Carve } from "./screens/Carve";
 import { Settings } from "./screens/Settings";
 
 export function App() {
@@ -18,6 +20,8 @@ export function App() {
         {screen === "Dashboard" && <Dashboard />}
         {screen === "Drives" && <Drives />}
         {screen === "Scan" && <Scan />}
+        {screen === "Image" && <Image />}
+        {screen === "Carve" && <Carve />}
         {screen === "Results" && <Results />}
         {screen === "Settings" && <Settings />}
       </main>

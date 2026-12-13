@@ -86,6 +86,58 @@ pub struct ProgressEvent {
     pub bad_bytes: u64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageRequest {
+    pub image_path: Option<String>,
+    pub device_id: Option<String>,
+    pub output_path: String,
+    pub map_path: Option<String>,
+    pub operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BadRangeInfo {
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageResultInfo {
+    pub total_bytes: u64,
+    pub good_bytes: u64,
+    pub bad_bytes: u64,
+    pub bad_ranges: Vec<BadRangeInfo>,
+    pub resumed_from: u64,
+    pub verdict: String,
+    pub output_name: String,
+    pub map_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarveRequest {
+    pub image_path: Option<String>,
+    pub device_id: Option<String>,
+    pub operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarveHitInfo {
+    pub offset: u64,
+    pub size: u64,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarveResultInfo {
+    pub hits: Vec<CarveHitInfo>,
+}
+
 #[derive(Default)]
 pub struct AppState {
     tokens: Mutex<HashMap<String, CancelToken>>,
@@ -644,6 +696,203 @@ async fn recover(
     result
 }
 
+fn open_source(
+    image_path: Option<String>,
+    device_id: Option<String>,
+    what: &str,
+) -> Result<(Box<dyn ReadOnlyDevice>, Vec<PathBuf>, &'static str), String> {
+    let image_path = image_path.map(|p| sanitize(&p, 4096));
+    let device_id = device_id.map(|d| sanitize(&d, 256));
+    match (image_path.as_deref(), device_id.as_deref()) {
+        (Some(path), None) if !path.is_empty() => {
+            let canon =
+                std::fs::canonicalize(path).map_err(|e| format!("cannot resolve image: {e}"))?;
+            let dev = FileDevice::open(Path::new(path))
+                .map_err(|e| format!("cannot open image read-only: {e}"))?;
+            Ok((Box::new(dev), vec![canon], "image"))
+        }
+        (None, Some(id)) if !id.is_empty() => {
+            let disc = discovery::discover().map_err(|e| format!("discovery failed: {e}"))?;
+            let sel = discovery::resolve_device_id(&disc, id)?;
+            let sources = selection_sources(&sel, id);
+            let dev = discovery::open_selection(&sel, &|disk_id| {
+                FileDevice::open(&discovery::disk_device_path(disk_id))
+            })
+            .map_err(|e| format!("cannot open device read-only: {e}"))?;
+            Ok((dev, sources, "device"))
+        }
+        _ => Err(format!(
+            "{what} needs exactly one source: imagePath or deviceId"
+        )),
+    }
+}
+
+fn make_image_result(
+    report: &mdrs_engine::imaging::ImageReport,
+    out_name: &std::ffi::OsStr,
+    map_name: &std::ffi::OsStr,
+    sector_size: u64,
+) -> ImageResultInfo {
+    let verdict = if report.bad_bytes == 0 {
+        "COMPLETE".to_string()
+    } else {
+        format!(
+            "COMPLETE WITH {} BAD SECTORS",
+            report.bad_bytes.div_ceil(sector_size.max(1))
+        )
+    };
+    ImageResultInfo {
+        total_bytes: report.total,
+        good_bytes: report.good_bytes,
+        bad_bytes: report.bad_bytes,
+        bad_ranges: report
+            .bad_ranges
+            .iter()
+            .map(|r| BadRangeInfo {
+                offset: r.offset,
+                length: r.length,
+            })
+            .collect(),
+        resumed_from: report.resumed_from,
+        verdict,
+        output_name: sanitize(&out_name.to_string_lossy(), 256),
+        map_name: sanitize(&map_name.to_string_lossy(), 256),
+    }
+}
+
+fn create_image_blocking(
+    request: ImageRequest,
+    token: &CancelToken,
+    sink: &mut dyn ProgressSink,
+) -> Result<ImageResultInfo, String> {
+    let output_path = sanitize(&request.output_path, 4096);
+    if output_path.is_empty() {
+        return Err("create_image needs an output path".into());
+    }
+    let explicit_map = request
+        .map_path
+        .map(|p| sanitize(&p, 4096))
+        .filter(|p| !p.is_empty());
+    let map_path_str = explicit_map.unwrap_or_else(|| format!("{output_path}.map"));
+    let (dev, sources, kind) = open_source(request.image_path, request.device_id, "create_image")?;
+    let (out_dir, out_name) = output_dest(&output_path)?;
+    ensure_no_conflict(&sources, &out_dir, &out_name, kind)?;
+    let (map_dir, map_name) = output_dest(&map_path_str)?;
+    ensure_no_conflict(&sources, &map_dir, &map_name, kind)?;
+    if map_dir.join(&map_name) == out_dir.join(&out_name) {
+        return Err("map file must differ from the output image".into());
+    }
+    let out_full = out_dir.join(&out_name);
+    let map_full = map_dir.join(&map_name);
+    let out_exists = out_full.exists();
+    let map_exists = map_full.exists();
+    if out_exists && !map_exists {
+        return Err(
+            "output image exists without a map file; refusing (remove the image or pass a map to an existing image+map pair)"
+                .into(),
+        );
+    }
+    if map_exists && !out_exists {
+        return Err("map file exists without an image; refusing".into());
+    }
+    let mut file = if out_exists {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&out_full)
+    } else {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&out_full)
+    }
+    .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
+    let mut map = if map_exists {
+        mdrs_engine::imaging::ImageMap::load(&map_full)
+            .map_err(|e| format!("cannot load map: {e}"))?
+    } else {
+        mdrs_engine::imaging::ImageMap::new()
+    };
+    let opts = mdrs_engine::imaging::ImageOpts {
+        map_path: Some(map_full.clone()),
+        ..Default::default()
+    };
+    let sector_size = opts.sector_size;
+    let report =
+        mdrs_engine::imaging::image_device(dev.as_ref(), &mut file, &mut map, &opts, token, sink)
+            .map_err(|e| sanitize(&format!("imaging failed: {e}"), 512))?;
+    Ok(make_image_result(
+        &report,
+        &out_name,
+        &map_name,
+        sector_size,
+    ))
+}
+
+fn carve_blocking(
+    request: CarveRequest,
+    token: &CancelToken,
+    sink: &mut dyn ProgressSink,
+) -> Result<CarveResultInfo, String> {
+    let (dev, _sources, _kind) = open_source(request.image_path, request.device_id, "carve")?;
+    let mut control = Control::new(token, sink);
+    let hits = mdrs_engine::carve::scan_carves_with_control(dev.as_ref(), &mut control)
+        .map_err(|e| sanitize(&format!("carve failed: {e}"), 512))?;
+    Ok(CarveResultInfo {
+        hits: hits
+            .into_iter()
+            .map(|h| CarveHitInfo {
+                offset: h.offset,
+                size: h.size,
+                kind: h.kind.as_str().to_string(),
+            })
+            .collect(),
+    })
+}
+
+#[tauri::command]
+async fn create_image(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: ImageRequest,
+) -> Result<ImageResultInfo, String> {
+    let (operation_id, token) = begin_operation(&state, request.operation_id.clone());
+    let sink = TauriProgressSink {
+        app: app.clone(),
+        operation_id: operation_id.clone(),
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut sink = sink;
+        create_image_blocking(request, &token, &mut sink)
+    })
+    .await
+    .map_err(|e| format!("create_image task failed: {e}"))?;
+    state.unregister(&operation_id);
+    result
+}
+
+#[tauri::command]
+async fn carve(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: CarveRequest,
+) -> Result<CarveResultInfo, String> {
+    let (operation_id, token) = begin_operation(&state, request.operation_id.clone());
+    let sink = TauriProgressSink {
+        app: app.clone(),
+        operation_id: operation_id.clone(),
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut sink = sink;
+        carve_blocking(request, &token, &mut sink)
+    })
+    .await
+    .map_err(|e| format!("carve task failed: {e}"))?;
+    state.unregister(&operation_id);
+    result
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -651,7 +900,9 @@ pub fn run() {
             list_devices,
             scan,
             recover,
-            cancel
+            cancel,
+            create_image,
+            carve
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -823,5 +1074,79 @@ mod tests {
         assert!(!state.cancel("missing"));
         state.unregister("op-1");
         assert!(!state.cancel("op-1"));
+    }
+
+    #[test]
+    fn image_result_mapping_and_verdicts() {
+        let clean = mdrs_engine::imaging::ImageReport {
+            total: 1000,
+            good_bytes: 1000,
+            bad_bytes: 0,
+            bad_ranges: Vec::new(),
+            resumed_from: 0,
+        };
+        let info = make_image_result(&clean, "out.img".as_ref(), "out.img.map".as_ref(), 512);
+        assert_eq!(info.verdict, "COMPLETE");
+        assert_eq!(info.total_bytes, 1000);
+        let dirty = mdrs_engine::imaging::ImageReport {
+            total: 1000,
+            good_bytes: 488,
+            bad_bytes: 512,
+            bad_ranges: vec![mdrs_engine::imaging::MapRange {
+                offset: 512,
+                length: 512,
+                status: mdrs_engine::imaging::RangeStatus::Bad,
+            }],
+            resumed_from: 256,
+        };
+        let info = make_image_result(&dirty, "out.img".as_ref(), "out.img.map".as_ref(), 512);
+        assert_eq!(info.verdict, "COMPLETE WITH 1 BAD SECTORS");
+        assert_eq!(info.bad_ranges[0].offset, 512);
+        assert_eq!(info.resumed_from, 256);
+    }
+
+    #[test]
+    fn image_and_carve_need_exactly_one_source() {
+        let token = CancelToken::new();
+        let req = ImageRequest {
+            image_path: Some("x.img".into()),
+            device_id: Some("sda".into()),
+            output_path: "/tmp/out.img".into(),
+            map_path: None,
+            operation_id: None,
+        };
+        assert!(
+            create_image_blocking(req, &token, &mut mdrs_engine::control::NoopSink)
+                .unwrap_err()
+                .contains("exactly one source")
+        );
+        let req = CarveRequest {
+            image_path: None,
+            device_id: None,
+            operation_id: None,
+        };
+        assert!(
+            carve_blocking(req, &token, &mut mdrs_engine::control::NoopSink)
+                .unwrap_err()
+                .contains("exactly one source")
+        );
+    }
+
+    #[test]
+    fn create_image_refuses_output_equal_to_source() {
+        let token = CancelToken::new();
+        let src = std::env::temp_dir().join(format!("mdrs-img-src-{}", std::process::id()));
+        std::fs::write(&src, b"not a real image").unwrap();
+        let req = ImageRequest {
+            image_path: Some(src.to_string_lossy().into_owned()),
+            device_id: None,
+            output_path: src.to_string_lossy().into_owned(),
+            map_path: None,
+            operation_id: None,
+        };
+        let err =
+            create_image_blocking(req, &token, &mut mdrs_engine::control::NoopSink).unwrap_err();
+        std::fs::remove_file(&src).ok();
+        assert!(err.contains("conflicts with the source image"), "{err}");
     }
 }

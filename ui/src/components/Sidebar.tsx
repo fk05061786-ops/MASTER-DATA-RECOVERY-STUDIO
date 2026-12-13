@@ -1,4 +1,4 @@
-export const SCREENS = ["Dashboard", "Drives", "Scan", "Results", "Settings"] as const;
+export const SCREENS = ["Dashboard", "Drives", "Scan", "Image", "Carve", "Results", "Settings"] as const;
 export type Screen = (typeof SCREENS)[number];
 
 interface SidebarProps {
