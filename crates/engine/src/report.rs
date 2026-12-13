@@ -211,6 +211,31 @@ mod tests {
     }
 
     #[test]
+    fn sha256_of_file_crosscheck_generated_fixtures() {
+        // Generated fixture on disk (1,000,000 x 'a') must hash, via the
+        // streaming file path, to the known NIST vector — and agree with
+        // the in-memory implementation.
+        let path = tmp("sha-million");
+        std::fs::write(&path, vec![b'a'; 1_000_000]).unwrap();
+        let digest = sha256_of_file(&path).unwrap();
+        assert_eq!(
+            digest,
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        assert_eq!(digest, crate::imaging::sha256_hex(&vec![b'a'; 1_000_000]));
+        std::fs::remove_file(&path).ok();
+
+        // Small generated fixture with a known hash ("hello").
+        let path = tmp("sha-hello");
+        std::fs::write(&path, b"hello").unwrap();
+        assert_eq!(
+            sha256_of_file(&path).unwrap(),
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn append_and_labels_and_sanitize() {
         let path = tmp("append");
         let _ = std::fs::remove_file(&path);

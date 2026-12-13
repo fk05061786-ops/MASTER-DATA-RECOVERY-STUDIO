@@ -548,6 +548,44 @@ mod tests {
     }
 
     #[test]
+    fn sha256_million_a_streamed_in_odd_chunks() {
+        // NIST vector: SHA-256 of 1,000,000 x 'a'.
+        const EXPECTED: &str = "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0";
+        let million = vec![b'a'; 1_000_000];
+        assert_eq!(sha256_hex(&million), EXPECTED);
+        // Streamed in odd-sized chunks (997 does not divide any block
+        // boundary), exercising the partial-block buffer paths.
+        let mut h = Sha256::new();
+        for chunk in million.chunks(997) {
+            h.update(chunk);
+        }
+        assert_eq!(hex(&h.finalize()), EXPECTED);
+        // Byte-at-a-time feeding of a prefix must agree with one-shot.
+        let mut h = Sha256::new();
+        for &b in &million[..1000] {
+            h.update(&[b]);
+        }
+        assert_eq!(hex(&h.finalize()), sha256_hex(&million[..1000]));
+    }
+
+    #[test]
+    fn sha256_block_boundary_lengths_agree_with_oneshot() {
+        // Lengths around padding/block boundaries: streamed (7-byte chunks)
+        // must equal one-shot for every length (internal consistency; the
+        // external vectors above pin absolute correctness).
+        for len in [
+            0usize, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000,
+        ] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut h = Sha256::new();
+            for chunk in data.chunks(7) {
+                h.update(chunk);
+            }
+            assert_eq!(hex(&h.finalize()), sha256_hex(&data), "len={len}");
+        }
+    }
+
+    #[test]
     fn map_roundtrip_and_merge() {
         let mut m = ImageMap::new();
         m.record(0, 512, RangeStatus::Good);
