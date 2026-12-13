@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/ports", "crates/engine", "crates/cli"]
+exclude = ["src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

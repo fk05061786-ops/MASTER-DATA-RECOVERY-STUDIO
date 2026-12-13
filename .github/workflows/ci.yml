@@ -51,6 +51,16 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --workspace --target x86_64-pc-windows-msvc
       - run: cargo build --release -p mdrs-cli --target x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build UI (tauri generate_context needs ui/dist)
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Check Tauri crate (mdrs-tauri, standalone workspace)
+        run: cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Build Tauri crate (mdrs-tauri, debug; no bundler/assets yet)
+        run: cargo build --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
         with:
           name: mdrs-cli-windows-x64

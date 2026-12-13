@@ -1,0 +1,16 @@
+[package]
+name = "mdrs-tauri"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Tauri 2 bridge for MASTER DATA RECOVERY STUDIO"
+
+[workspace]
+
+[dependencies]
+tauri = { version = "2.13", default-features = false, features = ["wry"] }
+mdrs-ports = { path = "../crates/ports" }
+serde = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+tauri-build = "2.8"
