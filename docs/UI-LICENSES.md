@@ -78,6 +78,19 @@ package	version	license
 @rollup/rollup-win32-ia32-msvc	4.70.2	MIT
 @rollup/rollup-win32-x64-gnu	4.70.2	MIT
 @rollup/rollup-win32-x64-msvc	4.70.2	MIT
+@tauri-apps/api	2.13.0	Apache-2.0 OR MIT
+@tauri-apps/cli	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-darwin-arm64	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-darwin-x64	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-linux-arm-gnueabihf	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-linux-arm64-gnu	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-linux-arm64-musl	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-linux-riscv64-gnu	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-linux-x64-gnu	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-linux-x64-musl	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-win32-arm64-msvc	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-win32-ia32-msvc	2.13.1	Apache-2.0 OR MIT
+@tauri-apps/cli-win32-x64-msvc	2.13.1	Apache-2.0 OR MIT
 @types/babel__core	7.20.5	MIT
 @types/babel__generator	7.27.1	MIT
 @types/babel__template	7.4.4	MIT

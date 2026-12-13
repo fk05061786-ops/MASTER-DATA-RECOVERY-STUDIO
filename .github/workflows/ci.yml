@@ -63,6 +63,16 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
       - name: Build Tauri crate (mdrs-tauri, debug; no bundler/assets yet)
         run: cargo build --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
+      - name: Build Tauri release bundle (mdrs-tauri .exe + installers)
+        run: npm --prefix ui exec -- tauri build --target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mdrs-tauri-windows-x64
+          path: |
+            src-tauri/target/x86_64-pc-windows-msvc/release/mdrs-tauri.exe
+            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/**
+          if-no-files-found: warn
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: mdrs-cli-windows-x64
