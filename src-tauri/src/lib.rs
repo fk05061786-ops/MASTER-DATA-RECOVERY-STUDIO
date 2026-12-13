@@ -62,11 +62,21 @@ fn to_device_infos(disc: &Discovery) -> Vec<DeviceInfo> {
 }
 
 /// List physical disks and partitions (read-only discovery, no device opened).
+// Private on purpose: a `pub` command at crate root makes tauri-macros emit
+// both `#[macro_export] macro_rules! __tauri_command_name_list_devices` and a
+// `pub use` of it here, colliding as E0255. `run()` registers the handler.
 #[tauri::command]
-pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
+fn list_devices() -> Result<Vec<DeviceInfo>, String> {
     discovery::discover()
         .map(|disc| to_device_infos(&disc))
         .map_err(|e| format!("discovery failed: {e}"))
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![list_devices])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
 }
 
 #[cfg(test)]
