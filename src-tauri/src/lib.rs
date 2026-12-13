@@ -3,14 +3,19 @@
 //! Step M5.3: only `list_devices` exists. It calls the read-only
 //! `mdrs_ports::discovery::discover()` and never opens a device.
 
+use mdrs_engine::control::{CancelToken, Control, Progress, ProgressSink};
 use mdrs_engine::fs_detect::{detect_filesystem, FilesystemKind};
 use mdrs_engine::scan_types::{Confidence, ScanResult as EngineScanResult};
 use mdrs_ports::discovery::{self, DeviceSelection, Discovery};
 use mdrs_ports::{FileDevice, ReadOnlyDevice};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use tauri::{AppHandle, Emitter, State};
 
 /// One disk or partition, with untrusted OS strings sanitized.
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +35,7 @@ pub struct DeviceInfo {
 pub struct ScanRequest {
     pub image_path: Option<String>,
     pub device_id: Option<String>,
+    pub operation_id: Option<String>,
 }
 
 /// One scanned entry, sanitized for display. Sizes stay u64 on the Rust side.
@@ -58,6 +64,7 @@ pub struct RecoverRequest {
     pub device_id: Option<String>,
     pub entry_path: String,
     pub output_path: String,
+    pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,6 +74,97 @@ pub struct RecoverResultInfo {
     pub confidence: String,
     pub bytes_written: u64,
     pub output_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressEvent {
+    pub operation_id: String,
+    pub stage: String,
+    pub done: u64,
+    pub total: u64,
+    pub bad_bytes: u64,
+}
+
+#[derive(Default)]
+pub struct AppState {
+    tokens: Mutex<HashMap<String, CancelToken>>,
+}
+
+impl AppState {
+    fn register(&self, id: &str) -> CancelToken {
+        let token = CancelToken::new();
+        self.tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), token.clone());
+        token
+    }
+
+    fn cancel(&self, id: &str) -> bool {
+        let token = self
+            .tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id)
+            .cloned();
+        match token {
+            Some(t) => {
+                t.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn unregister(&self, id: &str) {
+        self.tokens
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+    }
+}
+
+static OP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn begin_operation(state: &AppState, requested: Option<String>) -> (String, CancelToken) {
+    let id = match requested {
+        Some(raw) => {
+            let clean = sanitize(&raw, 128);
+            if clean.is_empty() {
+                fallback_operation_id()
+            } else {
+                clean
+            }
+        }
+        None => fallback_operation_id(),
+    };
+    let token = state.register(&id);
+    (id, token)
+}
+
+fn fallback_operation_id() -> String {
+    format!("op-{}", OP_COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+struct TauriProgressSink {
+    app: AppHandle,
+    operation_id: String,
+}
+
+impl ProgressSink for TauriProgressSink {
+    fn on_progress(&mut self, p: Progress) {
+        let _ = self.app.emit(
+            "progress",
+            ProgressEvent {
+                operation_id: self.operation_id.clone(),
+                stage: p.stage.to_string(),
+                done: p.done,
+                total: p.total,
+                bad_bytes: p.bad_bytes,
+            },
+        );
+    }
 }
 
 fn sanitize(s: &str, max_len: usize) -> String {
@@ -144,7 +242,10 @@ fn to_scan_entries(entries: Vec<EngineScanResult>) -> Vec<ScanEntryInfo> {
         .collect()
 }
 
-fn scan_read_only(dev: &dyn ReadOnlyDevice) -> Result<ScanResultInfo, String> {
+fn scan_read_only(
+    dev: &dyn ReadOnlyDevice,
+    control: &mut Control<'_>,
+) -> Result<ScanResultInfo, String> {
     let mut boot = [0u8; 512];
     dev.read_at(0, &mut boot)
         .map_err(|e| format!("cannot read boot sector: {e}"))?;
@@ -154,7 +255,8 @@ fn scan_read_only(dev: &dyn ReadOnlyDevice) -> Result<ScanResultInfo, String> {
                 .map_err(|e| format!("not a valid FAT32 volume: {e}"))?;
             (
                 "fat32",
-                mdrs_engine::fat32_scan::scan(dev, &bs).map_err(|e| format!("scan failed: {e}"))?,
+                mdrs_engine::fat32_scan::scan_with_control(dev, &bs, control)
+                    .map_err(|e| format!("scan failed: {e}"))?,
             )
         }
         FilesystemKind::ExFat => {
@@ -162,7 +264,8 @@ fn scan_read_only(dev: &dyn ReadOnlyDevice) -> Result<ScanResultInfo, String> {
                 .map_err(|e| format!("not a valid exFAT volume: {e}"))?;
             (
                 "exfat",
-                mdrs_engine::exfat_scan::scan(dev, &bs).map_err(|e| format!("scan failed: {e}"))?,
+                mdrs_engine::exfat_scan::scan_with_control(dev, &bs, control)
+                    .map_err(|e| format!("scan failed: {e}"))?,
             )
         }
         FilesystemKind::Ntfs => {
@@ -170,7 +273,8 @@ fn scan_read_only(dev: &dyn ReadOnlyDevice) -> Result<ScanResultInfo, String> {
                 .map_err(|e| format!("not a valid NTFS volume: {e}"))?;
             (
                 "ntfs",
-                mdrs_engine::ntfs_scan::scan(dev).map_err(|e| format!("scan failed: {e}"))?,
+                mdrs_engine::ntfs_scan::scan_with_control(dev, control)
+                    .map_err(|e| format!("scan failed: {e}"))?,
             )
         }
         FilesystemKind::Unknown => return Err("unknown filesystem".into()),
@@ -181,7 +285,11 @@ fn scan_read_only(dev: &dyn ReadOnlyDevice) -> Result<ScanResultInfo, String> {
     })
 }
 
-fn scan_blocking(request: ScanRequest) -> Result<ScanResultInfo, String> {
+fn scan_blocking(
+    request: ScanRequest,
+    token: &CancelToken,
+    sink: &mut dyn ProgressSink,
+) -> Result<ScanResultInfo, String> {
     let image_path = request.image_path.map(|p| sanitize(&p, 4096));
     let device_id = request.device_id.map(|d| sanitize(&d, 256));
     let dev: Box<dyn ReadOnlyDevice> = match (image_path.as_deref(), device_id.as_deref()) {
@@ -199,14 +307,34 @@ fn scan_blocking(request: ScanRequest) -> Result<ScanResultInfo, String> {
         }
         _ => return Err("scan needs exactly one source: imagePath or deviceId".into()),
     };
-    scan_read_only(dev.as_ref())
+    let mut control = Control::new(token, sink);
+    scan_read_only(dev.as_ref(), &mut control)
 }
 
 #[tauri::command]
-async fn scan(request: ScanRequest) -> Result<ScanResultInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_blocking(request))
-        .await
-        .map_err(|e| format!("scan task failed: {e}"))?
+async fn scan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: ScanRequest,
+) -> Result<ScanResultInfo, String> {
+    let (operation_id, token) = begin_operation(&state, request.operation_id.clone());
+    let sink = TauriProgressSink {
+        app: app.clone(),
+        operation_id: operation_id.clone(),
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut sink = sink;
+        scan_blocking(request, &token, &mut sink)
+    })
+    .await
+    .map_err(|e| format!("scan task failed: {e}"))?;
+    state.unregister(&operation_id);
+    result
+}
+
+#[tauri::command]
+fn cancel(state: State<'_, AppState>, operation_id: String) -> bool {
+    state.cancel(&sanitize(&operation_id, 128))
 }
 
 enum Target {
@@ -316,23 +444,24 @@ fn ntfs_recover_one(
     path: &str,
     deleted: bool,
     out: &mut dyn Write,
+    control: &mut Control<'_>,
 ) -> Result<u64, String> {
-    let table =
-        mdrs_engine::ntfs_scan::load_records(dev, bs).map_err(|e| format!("scan failed: {e}"))?;
+    let table = mdrs_engine::ntfs_scan::load_records_with_control(dev, bs, control)
+        .map_err(|e| format!("scan failed: {e}"))?;
     let (idx, stream) = mdrs_engine::ntfs_scan::locate_stream_path(&table, path)
         .ok_or_else(|| "path not found in scan (use the exact path from scan)".to_string())?;
     let res = match (stream.is_empty(), deleted) {
-        (true, false) => {
-            mdrs_engine::ntfs_recover::recover_live_resolved(dev, bs, &table, idx, out)
-        }
-        (true, true) => {
-            mdrs_engine::ntfs_recover::recover_deleted_resolved(dev, bs, &table, idx, out)
-        }
-        (false, false) => mdrs_engine::ntfs_recover::recover_live_resolved_named(
-            dev, bs, &table, idx, &stream, out,
+        (true, false) => mdrs_engine::ntfs_recover::recover_live_resolved_with_control(
+            dev, bs, &table, idx, out, control,
         ),
-        (false, true) => mdrs_engine::ntfs_recover::recover_deleted_resolved_named(
-            dev, bs, &table, idx, &stream, out,
+        (true, true) => mdrs_engine::ntfs_recover::recover_deleted_resolved_with_control(
+            dev, bs, &table, idx, out, control,
+        ),
+        (false, false) => mdrs_engine::ntfs_recover::recover_live_resolved_named_with_control(
+            dev, bs, &table, idx, &stream, out, control,
+        ),
+        (false, true) => mdrs_engine::ntfs_recover::recover_deleted_resolved_named_with_control(
+            dev, bs, &table, idx, &stream, out, control,
         ),
     };
     res.map_err(|e| e.to_string())
@@ -343,43 +472,62 @@ fn recover_entry(
     target: &Target,
     entry: &EngineScanResult,
     out: &mut dyn Write,
+    control: &mut Control<'_>,
 ) -> Result<u64, String> {
     match (target, entry.confidence) {
         (Target::Fat32(bs), Confidence::Live) => {
             let size = u32::try_from(entry.size)
                 .map_err(|_| "file size exceeds FAT32 4 GiB limit".to_string())?;
-            mdrs_engine::fat32_recover::recover_live(dev, bs, entry.first_cluster, size, out)
-                .map_err(|e| e.to_string())
-        }
-        (Target::Fat32(bs), Confidence::BestEffortGuess) => {
-            let size = u32::try_from(entry.size)
-                .map_err(|_| "file size exceeds FAT32 4 GiB limit".to_string())?;
-            mdrs_engine::fat32_recover::recover_deleted_contiguous_guess(
+            mdrs_engine::fat32_recover::recover_live_with_control(
                 dev,
                 bs,
                 entry.first_cluster,
                 size,
                 out,
+                control,
+            )
+            .map_err(|e| e.to_string())
+        }
+        (Target::Fat32(bs), Confidence::BestEffortGuess) => {
+            let size = u32::try_from(entry.size)
+                .map_err(|_| "file size exceeds FAT32 4 GiB limit".to_string())?;
+            mdrs_engine::fat32_recover::recover_deleted_with_control(
+                dev,
+                bs,
+                entry.first_cluster,
+                size,
+                out,
+                control,
             )
             .map_err(|e| e.to_string())
         }
         (Target::ExFat(bs), Confidence::Live) => {
-            mdrs_engine::exfat_recover::recover_live(dev, bs, entry.first_cluster, entry.size, out)
-                .map_err(|e| e.to_string())
-        }
-        (Target::ExFat(bs), Confidence::BestEffortGuess) => {
-            mdrs_engine::exfat_recover::recover_deleted_contiguous_guess(
+            mdrs_engine::exfat_recover::recover_live_with_control(
                 dev,
                 bs,
                 entry.first_cluster,
                 entry.size,
                 out,
+                control,
             )
             .map_err(|e| e.to_string())
         }
-        (Target::Ntfs(bs), Confidence::Live) => ntfs_recover_one(dev, bs, &entry.path, false, out),
+        (Target::ExFat(bs), Confidence::BestEffortGuess) => {
+            mdrs_engine::exfat_recover::recover_deleted_with_control(
+                dev,
+                bs,
+                entry.first_cluster,
+                entry.size,
+                out,
+                control,
+            )
+            .map_err(|e| e.to_string())
+        }
+        (Target::Ntfs(bs), Confidence::Live) => {
+            ntfs_recover_one(dev, bs, &entry.path, false, out, control)
+        }
         (Target::Ntfs(bs), Confidence::BestEffortGuess) => {
-            ntfs_recover_one(dev, bs, &entry.path, true, out)
+            ntfs_recover_one(dev, bs, &entry.path, true, out, control)
         }
         (_, Confidence::Carved) => {
             Err("carved hits are recovered with 'carve <image> <offset> <out>'".to_string())
@@ -401,7 +549,11 @@ fn make_recover_result(
     }
 }
 
-fn recover_blocking(request: RecoverRequest) -> Result<RecoverResultInfo, String> {
+fn recover_blocking(
+    request: RecoverRequest,
+    token: &CancelToken,
+    sink: &mut dyn ProgressSink,
+) -> Result<RecoverResultInfo, String> {
     let image_path = request.image_path.map(|p| sanitize(&p, 4096));
     let device_id = request.device_id.map(|d| sanitize(&d, 256));
     let entry_path = sanitize(&request.entry_path, 1024);
@@ -450,7 +602,10 @@ fn recover_blocking(request: RecoverRequest) -> Result<RecoverResultInfo, String
         .create_new(true)
         .open(&out_file_path)
         .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
-    let result = recover_entry(dev.as_ref(), &target, entry, &mut out_file);
+    let result = {
+        let mut control = Control::new(token, sink);
+        recover_entry(dev.as_ref(), &target, entry, &mut out_file, &mut control)
+    };
     let bytes = match result {
         Ok(n) if n == entry.size => n,
         Ok(n) => {
@@ -469,15 +624,35 @@ fn recover_blocking(request: RecoverRequest) -> Result<RecoverResultInfo, String
 }
 
 #[tauri::command]
-async fn recover(request: RecoverRequest) -> Result<RecoverResultInfo, String> {
-    tauri::async_runtime::spawn_blocking(move || recover_blocking(request))
-        .await
-        .map_err(|e| format!("recover task failed: {e}"))?
+async fn recover(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: RecoverRequest,
+) -> Result<RecoverResultInfo, String> {
+    let (operation_id, token) = begin_operation(&state, request.operation_id.clone());
+    let sink = TauriProgressSink {
+        app: app.clone(),
+        operation_id: operation_id.clone(),
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut sink = sink;
+        recover_blocking(request, &token, &mut sink)
+    })
+    .await
+    .map_err(|e| format!("recover task failed: {e}"))?;
+    state.unregister(&operation_id);
+    result
 }
 
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![list_devices, scan, recover])
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            list_devices,
+            scan,
+            recover,
+            cancel
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -519,20 +694,27 @@ mod tests {
 
     #[test]
     fn scan_request_needs_exactly_one_source() {
+        let token = CancelToken::new();
         let both = ScanRequest {
             image_path: Some("x.img".into()),
             device_id: Some("sda".into()),
+            operation_id: None,
         };
-        assert!(scan_blocking(both)
-            .unwrap_err()
-            .contains("exactly one source"));
+        assert!(
+            scan_blocking(both, &token, &mut mdrs_engine::control::NoopSink)
+                .unwrap_err()
+                .contains("exactly one source")
+        );
         let neither = ScanRequest {
             image_path: None,
             device_id: None,
+            operation_id: None,
         };
-        assert!(scan_blocking(neither)
-            .unwrap_err()
-            .contains("exactly one source"));
+        assert!(
+            scan_blocking(neither, &token, &mut mdrs_engine::control::NoopSink)
+                .unwrap_err()
+                .contains("exactly one source")
+        );
     }
 
     #[test]
@@ -583,15 +765,19 @@ mod tests {
 
     #[test]
     fn recover_request_validation_and_mapping() {
+        let token = CancelToken::new();
         let both = RecoverRequest {
             image_path: Some("x.img".into()),
             device_id: Some("sda".into()),
             entry_path: "a.txt".into(),
             output_path: "/tmp/out.bin".into(),
+            operation_id: None,
         };
-        assert!(recover_blocking(both)
-            .unwrap_err()
-            .contains("exactly one source"));
+        assert!(
+            recover_blocking(both, &token, &mut mdrs_engine::control::NoopSink)
+                .unwrap_err()
+                .contains("exactly one source")
+        );
         let entry = EngineScanResult {
             path: "a.txt".into(),
             size: 3,
@@ -618,9 +804,24 @@ mod tests {
             device_id: None,
             entry_path: "a.txt".into(),
             output_path: "/definitely/not/a/real/dir/out.bin".into(),
+            operation_id: None,
         };
-        assert!(recover_blocking(missing_parent)
-            .unwrap_err()
-            .contains("cannot resolve image"));
+        assert!(
+            recover_blocking(missing_parent, &token, &mut mdrs_engine::control::NoopSink)
+                .unwrap_err()
+                .contains("cannot resolve image")
+        );
+    }
+
+    #[test]
+    fn cancel_registry_trips_token_once() {
+        let state = AppState::default();
+        let token = state.register("op-1");
+        assert!(!token.is_cancelled());
+        assert!(state.cancel("op-1"));
+        assert!(token.is_cancelled());
+        assert!(!state.cancel("missing"));
+        state.unregister("op-1");
+        assert!(!state.cancel("op-1"));
     }
 }

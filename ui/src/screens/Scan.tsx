@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { formatBytes } from "../types";
 import { useDevices } from "../hooks/useDevices";
 
@@ -23,6 +24,20 @@ interface RecoverResult {
   outputName: string;
 }
 
+interface ProgressEvent {
+  operationId: string;
+  stage: string;
+  done: number;
+  total: number;
+  badBytes: number;
+}
+
+function newOperationId(): string {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 type Source = "device" | "image";
 
 export function Scan() {
@@ -38,8 +53,41 @@ export function Scan() {
   const [recovering, setRecovering] = useState(false);
   const [recoverError, setRecoverError] = useState<string | null>(null);
   const [recoverResult, setRecoverResult] = useState<RecoverResult | null>(null);
+  const [progress, setProgress] = useState<ProgressEvent | null>(null);
+  const activeOperation = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    listen<ProgressEvent>("progress", (event) => {
+      if (event.payload.operationId === activeOperation.current) {
+        setProgress(event.payload);
+      }
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [isTauri]);
+
+  async function cancelActive() {
+    const operationId = activeOperation.current;
+    if (!operationId) return;
+    try {
+      await invoke<boolean>("cancel", { operationId });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
 
   async function runScan() {
+    const operationId = newOperationId();
+    activeOperation.current = operationId;
+    setProgress(null);
     setRunning(true);
     setError(null);
     setResult(null);
@@ -49,19 +97,23 @@ export function Scan() {
     try {
       const request =
         source === "device"
-          ? { deviceId: deviceId || null, imagePath: null }
-          : { imagePath: imagePath || null, deviceId: null };
+          ? { deviceId: deviceId || null, imagePath: null, operationId }
+          : { imagePath: imagePath || null, deviceId: null, operationId };
       const res = await invoke<ScanResult>("scan", { request });
       setResult(res);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      if (activeOperation.current === operationId) activeOperation.current = null;
       setRunning(false);
     }
   }
 
   async function runRecover() {
     if (!selectedPath) return;
+    const operationId = newOperationId();
+    activeOperation.current = operationId;
+    setProgress(null);
     setRecovering(true);
     setRecoverError(null);
     setRecoverResult(null);
@@ -71,12 +123,18 @@ export function Scan() {
           ? { deviceId: deviceId || null, imagePath: null }
           : { imagePath: imagePath || null, deviceId: null };
       const res = await invoke<RecoverResult>("recover", {
-        request: { ...base, entryPath: selectedPath, outputPath: outputPath.trim() },
+        request: {
+          ...base,
+          entryPath: selectedPath,
+          outputPath: outputPath.trim(),
+          operationId,
+        },
       });
       setRecoverResult(res);
     } catch (e) {
       setRecoverError(e instanceof Error ? e.message : String(e));
     } finally {
+      if (activeOperation.current === operationId) activeOperation.current = null;
       setRecovering(false);
     }
   }
@@ -137,10 +195,27 @@ export function Scan() {
       <button
         type="button"
         onClick={runScan}
-        disabled={running || (source === "device" ? !deviceId : !imagePath.trim())}
+        disabled={running || recovering || (source === "device" ? !deviceId : !imagePath.trim())}
       >
         {running ? "Scanning…" : "Start scan"}
-      </button>
+      </button>{" "}
+      {(running || recovering) && (
+        <button type="button" onClick={cancelActive}>
+          Cancel
+        </button>
+      )}
+      {(running || recovering) && progress && (
+        <p>
+          {progress.stage}: {progress.done}
+          {progress.total > 0
+            ? ` / ${progress.total} (${Math.min(
+                100,
+                Math.floor((progress.done / progress.total) * 100),
+              )}%)`
+            : ""}
+          {progress.badBytes > 0 ? ` — bad bytes: ${progress.badBytes}` : ""}
+        </p>
+      )}
       {error && <p className="error">Error: {error}</p>}
       {result && (
         <>
@@ -200,7 +275,7 @@ export function Scan() {
           <button
             type="button"
             onClick={runRecover}
-            disabled={recovering || !selectedPath || !outputPath.trim()}
+            disabled={recovering || running || !selectedPath || !outputPath.trim()}
           >
             {recovering ? "Recovering…" : "Recover to destination"}
           </button>
