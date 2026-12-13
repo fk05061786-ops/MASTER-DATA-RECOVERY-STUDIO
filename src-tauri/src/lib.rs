@@ -64,6 +64,7 @@ pub struct RecoverRequest {
     pub device_id: Option<String>,
     pub entry_path: String,
     pub output_path: String,
+    pub report_path: Option<String>,
     pub operation_id: Option<String>,
 }
 
@@ -136,6 +137,44 @@ pub struct CarveHitInfo {
 #[serde(rename_all = "camelCase")]
 pub struct CarveResultInfo {
     pub hits: Vec<CarveHitInfo>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractCarveRequest {
+    pub image_path: Option<String>,
+    pub device_id: Option<String>,
+    pub offset: u64,
+    pub output_path: String,
+    pub operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractCarveResultInfo {
+    pub offset: u64,
+    pub size: u64,
+    pub kind: String,
+    pub bytes_written: u64,
+    pub output_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfoRequest {
+    pub session_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfoResult {
+    pub filesystem: String,
+    pub source_size: u64,
+    pub entry_count: usize,
+    pub live: usize,
+    pub best_effort: usize,
+    pub carved: usize,
+    pub deleted: usize,
 }
 
 #[derive(Default)]
@@ -610,6 +649,10 @@ fn recover_blocking(
     let device_id = request.device_id.map(|d| sanitize(&d, 256));
     let entry_path = sanitize(&request.entry_path, 1024);
     let output_path = sanitize(&request.output_path, 4096);
+    let report_path = request
+        .report_path
+        .map(|p| sanitize(&p, 4096))
+        .filter(|p| !p.is_empty());
     if entry_path.is_empty() {
         return Err("recover needs an entry path from scan".into());
     }
@@ -632,6 +675,18 @@ fn recover_blocking(
     };
     let (out_dir, out_name) = output_dest(&output_path)?;
     ensure_no_conflict(&sources, &out_dir, &out_name, kind)?;
+    let source_display = sanitize(&sources[0].display().to_string(), 512);
+    let report_file: Option<PathBuf> = match &report_path {
+        Some(rp) => {
+            let (rdir, rname) = output_dest(rp)?;
+            ensure_no_conflict(&sources, &rdir, &rname, kind)?;
+            if rdir.join(&rname) == out_dir.join(&out_name) {
+                return Err("report file must differ from the recovery output".into());
+            }
+            Some(rdir.join(&rname))
+        }
+        None => None,
+    };
     let dev: Box<dyn ReadOnlyDevice> = match &selection {
         Some(sel) => discovery::open_selection(sel, &|disk_id| {
             FileDevice::open(&discovery::disk_device_path(disk_id))
@@ -658,21 +713,50 @@ fn recover_blocking(
         let mut control = Control::new(token, sink);
         recover_entry(dev.as_ref(), &target, entry, &mut out_file, &mut control)
     };
-    let bytes = match result {
-        Ok(n) if n == entry.size => n,
+    let outcome: Result<RecoverResultInfo, String> = match result {
+        Ok(n) if n == entry.size => Ok(make_recover_result(&target, entry, n, &out_name)),
         Ok(n) => {
             let _ = std::fs::remove_file(&out_file_path);
-            return Err(sanitize(
+            Err(sanitize(
                 &format!("size mismatch: wrote {n}, expected {}", entry.size),
                 512,
-            ));
+            ))
         }
         Err(e) => {
             let _ = std::fs::remove_file(&out_file_path);
-            return Err(sanitize(&format!("recover failed: {e}"), 512));
+            Err(sanitize(&format!("recover failed: {e}"), 512))
         }
     };
-    Ok(make_recover_result(&target, entry, bytes, &out_name))
+    if let Some(report_file) = &report_file {
+        let (size, sha256) = if out_file_path.exists() {
+            let size = std::fs::metadata(&out_file_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let sha = mdrs_engine::report::sha256_of_file(&out_file_path)
+                .map_err(|e| format!("report failed: {e}"))?;
+            (size, sha)
+        } else {
+            (0, String::new())
+        };
+        let error = if token.is_cancelled() {
+            Some("CANCELLED".to_string())
+        } else {
+            outcome.as_ref().err().cloned()
+        };
+        mdrs_engine::report::append_report(
+            report_file,
+            &mdrs_engine::report::ReportEntry {
+                source_path: source_display.clone(),
+                output_path: out_file_path.display().to_string(),
+                size,
+                sha256,
+                label: mdrs_engine::report::confidence_label(entry.confidence),
+                error,
+            },
+        )
+        .map_err(|e| format!("report failed: {e}"))?;
+    }
+    outcome
 }
 
 #[tauri::command]
@@ -893,6 +977,138 @@ async fn carve(
     result
 }
 
+fn make_extract_result(
+    hit: &mdrs_engine::carve::CarveResult,
+    bytes_written: u64,
+    out_name: &std::ffi::OsStr,
+) -> ExtractCarveResultInfo {
+    ExtractCarveResultInfo {
+        offset: hit.offset,
+        size: hit.size,
+        kind: hit.kind.as_str().to_string(),
+        bytes_written,
+        output_name: sanitize(&out_name.to_string_lossy(), 256),
+    }
+}
+
+fn extract_carve_blocking(
+    request: ExtractCarveRequest,
+    token: &CancelToken,
+    sink: &mut dyn ProgressSink,
+) -> Result<ExtractCarveResultInfo, String> {
+    let output_path = sanitize(&request.output_path, 4096);
+    if output_path.is_empty() {
+        return Err("extract_carve needs an output path".into());
+    }
+    let (dev, sources, kind) = open_source(request.image_path, request.device_id, "extract_carve")?;
+    let (out_dir, out_name) = output_dest(&output_path)?;
+    ensure_no_conflict(&sources, &out_dir, &out_name, kind)?;
+    let out_file_path = out_dir.join(&out_name);
+    let mut control = Control::new(token, sink);
+    let hits = mdrs_engine::carve::scan_carves_with_control(dev.as_ref(), &mut control)
+        .map_err(|e| sanitize(&format!("carve failed: {e}"), 512))?;
+    let hit = hits
+        .iter()
+        .find(|h| h.offset == request.offset)
+        .ok_or_else(|| {
+            format!(
+                "no carved hit at offset {} (run carve to list hits)",
+                request.offset
+            )
+        })?
+        .clone();
+    let mut out_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out_file_path)
+        .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
+    let written = mdrs_engine::carve::extract_carve_with_control(
+        dev.as_ref(),
+        &hit,
+        &mut out_file,
+        &mut control,
+    );
+    let bytes = match written {
+        Ok(n) if n == hit.size => n,
+        Ok(n) => {
+            let _ = std::fs::remove_file(&out_file_path);
+            return Err(sanitize(
+                &format!("size mismatch: wrote {n}, expected {}", hit.size),
+                512,
+            ));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_file_path);
+            return Err(sanitize(&format!("carve extract failed: {e}"), 512));
+        }
+    };
+    Ok(make_extract_result(&hit, bytes, &out_name))
+}
+
+fn make_session_info(session: &mdrs_engine::session::Session) -> SessionInfoResult {
+    let (mut live, mut best_effort, mut carved, mut deleted) = (0usize, 0usize, 0usize, 0usize);
+    for e in &session.entries {
+        match e.confidence {
+            Confidence::Live => live += 1,
+            Confidence::BestEffortGuess => best_effort += 1,
+            Confidence::Carved => carved += 1,
+        }
+        if e.is_deleted {
+            deleted += 1;
+        }
+    }
+    SessionInfoResult {
+        filesystem: match session.entries.first() {
+            Some(first) => match first.fs {
+                mdrs_engine::session::SessionFs::Fat32 => "fat32",
+                mdrs_engine::session::SessionFs::ExFat => "exfat",
+                mdrs_engine::session::SessionFs::Ntfs => "ntfs",
+                mdrs_engine::session::SessionFs::Carve => "carve",
+            }
+            .to_string(),
+            None => "unknown".to_string(),
+        },
+        source_size: session.source_size,
+        entry_count: session.entries.len(),
+        live,
+        best_effort,
+        carved,
+        deleted,
+    }
+}
+
+#[tauri::command]
+async fn extract_carve(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: ExtractCarveRequest,
+) -> Result<ExtractCarveResultInfo, String> {
+    let (operation_id, token) = begin_operation(&state, request.operation_id.clone());
+    let sink = TauriProgressSink {
+        app: app.clone(),
+        operation_id: operation_id.clone(),
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut sink = sink;
+        extract_carve_blocking(request, &token, &mut sink)
+    })
+    .await
+    .map_err(|e| format!("extract_carve task failed: {e}"))?;
+    state.unregister(&operation_id);
+    result
+}
+
+#[tauri::command]
+fn session_info(request: SessionInfoRequest) -> Result<SessionInfoResult, String> {
+    let path = sanitize(&request.session_path, 4096);
+    if path.is_empty() {
+        return Err("session_info needs a session path".into());
+    }
+    let session = mdrs_engine::session::load_session(Path::new(&path))
+        .map_err(|e| sanitize(&format!("cannot load session: {e}"), 512))?;
+    Ok(make_session_info(&session))
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -902,7 +1118,9 @@ pub fn run() {
             recover,
             cancel,
             create_image,
-            carve
+            carve,
+            extract_carve,
+            session_info
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1022,6 +1240,7 @@ mod tests {
             device_id: Some("sda".into()),
             entry_path: "a.txt".into(),
             output_path: "/tmp/out.bin".into(),
+            report_path: None,
             operation_id: None,
         };
         assert!(
@@ -1055,6 +1274,7 @@ mod tests {
             device_id: None,
             entry_path: "a.txt".into(),
             output_path: "/definitely/not/a/real/dir/out.bin".into(),
+            report_path: None,
             operation_id: None,
         };
         assert!(
@@ -1074,6 +1294,106 @@ mod tests {
         assert!(!state.cancel("missing"));
         state.unregister("op-1");
         assert!(!state.cancel("op-1"));
+    }
+
+    #[test]
+    fn extract_carve_refuses_output_equal_to_source() {
+        let token = CancelToken::new();
+        let src = std::env::temp_dir().join(format!("mdrs-carve-src-{}", std::process::id()));
+        std::fs::write(&src, b"hello world, no signatures here").unwrap();
+        let req = ExtractCarveRequest {
+            image_path: Some(src.to_string_lossy().into_owned()),
+            device_id: None,
+            offset: 0,
+            output_path: src.to_string_lossy().into_owned(),
+            operation_id: None,
+        };
+        let err =
+            extract_carve_blocking(req, &token, &mut mdrs_engine::control::NoopSink).unwrap_err();
+        assert!(err.contains("conflicts with the source image"), "{err}");
+        let req = ExtractCarveRequest {
+            image_path: Some(src.to_string_lossy().into_owned()),
+            device_id: None,
+            offset: 0,
+            output_path: {
+                let mut p = src.clone();
+                p.set_file_name("carve-out.bin");
+                p.to_string_lossy().into_owned()
+            },
+            operation_id: None,
+        };
+        let err =
+            extract_carve_blocking(req, &token, &mut mdrs_engine::control::NoopSink).unwrap_err();
+        std::fs::remove_file(&src).ok();
+        assert!(err.contains("no carved hit at offset 0"), "{err}");
+    }
+
+    #[test]
+    fn extract_carve_result_mapping() {
+        let hit = mdrs_engine::carve::CarveResult {
+            offset: 4096,
+            size: 128,
+            kind: mdrs_engine::carve::CarveKind::Png,
+        };
+        let info = make_extract_result(&hit, 128, "hit.png".as_ref());
+        assert_eq!(info.offset, 4096);
+        assert_eq!(info.kind, "png");
+        assert_eq!(info.bytes_written, 128);
+        assert_eq!(info.output_name, "hit.png");
+    }
+
+    #[test]
+    fn session_info_mapping_counts() {
+        let entry = |confidence, is_deleted| mdrs_engine::session::SessionEntry {
+            fs: mdrs_engine::session::SessionFs::Ntfs,
+            confidence,
+            size: 1,
+            first_cluster: 2,
+            carve_offset: 0,
+            carve_kind: None,
+            is_deleted,
+            path: "x".into(),
+        };
+        let session = mdrs_engine::session::Session {
+            source_size: 999,
+            source_prefix_sha256: "ab".into(),
+            entries: vec![
+                entry(Confidence::Live, false),
+                entry(Confidence::BestEffortGuess, true),
+                entry(Confidence::Carved, true),
+            ],
+        };
+        let info = make_session_info(&session);
+        assert_eq!(info.filesystem, "ntfs");
+        assert_eq!(info.entry_count, 3);
+        assert_eq!(info.live, 1);
+        assert_eq!(info.best_effort, 1);
+        assert_eq!(info.carved, 1);
+        assert_eq!(info.deleted, 2);
+        assert_eq!(info.source_size, 999);
+    }
+
+    #[test]
+    fn recover_report_must_differ_from_output() {
+        let token = CancelToken::new();
+        let src = std::env::temp_dir().join(format!("mdrs-rec-src-{}", std::process::id()));
+        std::fs::write(&src, b"placeholder").unwrap();
+        let out = {
+            let mut p = src.clone();
+            p.set_file_name("rec-out.bin");
+            p.to_string_lossy().into_owned()
+        };
+        let req = RecoverRequest {
+            image_path: Some(src.to_string_lossy().into_owned()),
+            device_id: None,
+            entry_path: "a.txt".into(),
+            output_path: out.clone(),
+            report_path: Some(out),
+            operation_id: None,
+        };
+        let err = recover_blocking(req, &token, &mut mdrs_engine::control::NoopSink).unwrap_err();
+        std::fs::remove_file(&src).ok();
+        assert!(err.contains("report file must differ"), "{err}");
     }
 
     #[test]

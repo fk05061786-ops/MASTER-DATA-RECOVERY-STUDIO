@@ -14,6 +14,14 @@ interface CarveResult {
   hits: CarveHit[];
 }
 
+interface ExtractResult {
+  offset: number;
+  size: number;
+  kind: string;
+  bytesWritten: number;
+  outputName: string;
+}
+
 type Source = "device" | "image";
 
 export function Carve() {
@@ -25,12 +33,20 @@ export function Carve() {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<CarveResult | null>(null);
+  const [selectedOffset, setSelectedOffset] = useState<number | null>(null);
+  const [extractOutput, setExtractOutput] = useState("");
+  const [extracting, setExtracting] = useState(false);
+  const [extractError, setExtractError] = useState<string | null>(null);
+  const [extractResult, setExtractResult] = useState<ExtractResult | null>(null);
 
   async function runCarve() {
     const operationId = begin();
     setRunning(true);
     setError(null);
     setResult(null);
+    setSelectedOffset(null);
+    setExtractError(null);
+    setExtractResult(null);
     try {
       const request =
         source === "device"
@@ -43,6 +59,34 @@ export function Carve() {
     } finally {
       end(operationId);
       setRunning(false);
+    }
+  }
+
+  async function runExtract() {
+    if (selectedOffset === null) return;
+    const operationId = begin();
+    setExtracting(true);
+    setExtractError(null);
+    setExtractResult(null);
+    try {
+      const base =
+        source === "device"
+          ? { deviceId: deviceId || null, imagePath: null }
+          : { imagePath: imagePath || null, deviceId: null };
+      const res = await invoke<ExtractResult>("extract_carve", {
+        request: {
+          ...base,
+          offset: selectedOffset,
+          outputPath: extractOutput.trim(),
+          operationId,
+        },
+      });
+      setExtractResult(res);
+    } catch (e) {
+      setExtractError(e instanceof Error ? e.message : String(e));
+    } finally {
+      end(operationId);
+      setExtracting(false);
     }
   }
 
@@ -104,15 +148,19 @@ export function Carve() {
           />
         </p>
       )}
-      <button type="button" onClick={runCarve} disabled={running || !sourceReady}>
+      <button
+        type="button"
+        onClick={runCarve}
+        disabled={running || extracting || !sourceReady}
+      >
         {running ? "Carving…" : "Start deep scan"}
       </button>{" "}
-      {running && (
+      {(running || extracting) && (
         <button type="button" onClick={() => void cancel()}>
           Cancel
         </button>
       )}
-      {running && progress && (
+      {(running || extracting) && progress && (
         <p>
           {progress.stage}: {progress.done} hits so far
         </p>
@@ -134,7 +182,13 @@ export function Carve() {
               </thead>
               <tbody>
                 {result.hits.map((h) => (
-                  <tr key={h.offset}>
+                  <tr
+                    key={h.offset}
+                    onClick={() => setSelectedOffset(h.offset)}
+                    style={
+                      h.offset === selectedOffset ? { outline: "2px solid #2563eb" } : undefined
+                    }
+                  >
                     <td>{h.offset}</td>
                     <td>{formatBytes(h.size)}</td>
                     <td>{h.kind}</td>
@@ -145,8 +199,36 @@ export function Carve() {
           )}
           <p className="sample-note">
             Carved hits are signature-based and UNVERIFIED — false positives and fragments are
-            possible. Extraction is a separate step.
+            possible.
           </p>
+          <h2>Extract selected hit</h2>
+          <p>
+            Selected offset: {selectedOffset ?? "(click a row above)"}. Output must be a new
+            file, not on the source.
+          </p>
+          <p>
+            <input
+              type="text"
+              value={extractOutput}
+              onChange={(e) => setExtractOutput(e.target.value)}
+              placeholder="Destination file path (new file)"
+              size={48}
+            />
+          </p>
+          <button
+            type="button"
+            onClick={runExtract}
+            disabled={extracting || running || selectedOffset === null || !extractOutput.trim()}
+          >
+            {extracting ? "Extracting…" : "Extract hit"}
+          </button>
+          {extractError && <p className="error">Error: {extractError}</p>}
+          {extractResult && (
+            <p>
+              Wrote {formatBytes(extractResult.bytesWritten)} ({extractResult.kind} at offset{" "}
+              {extractResult.offset}) to {extractResult.outputName} — UNVERIFIED signature hit
+            </p>
+          )}
         </>
       )}
     </section>

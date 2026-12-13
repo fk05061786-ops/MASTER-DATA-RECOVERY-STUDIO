@@ -50,6 +50,7 @@ export function Scan() {
   const [result, setResult] = useState<ScanResult | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [outputPath, setOutputPath] = useState("");
+  const [reportPath, setReportPath] = useState("");
   const [recovering, setRecovering] = useState(false);
   const [recoverError, setRecoverError] = useState<string | null>(null);
   const [recoverResult, setRecoverResult] = useState<RecoverResult | null>(null);
@@ -127,6 +128,7 @@ export function Scan() {
           ...base,
           entryPath: selectedPath,
           outputPath: outputPath.trim(),
+          reportPath: reportPath.trim() || null,
           operationId,
         },
       });
@@ -269,6 +271,15 @@ export function Scan() {
               value={outputPath}
               onChange={(e) => setOutputPath(e.target.value)}
               placeholder="Destination file path (new file)"
+              size={48}
+            />
+          </p>
+          <p>
+            <input
+              type="text"
+              value={reportPath}
+              onChange={(e) => setReportPath(e.target.value)}
+              placeholder="Report file path (optional, appended)"
               size={48}
             />
           </p>
