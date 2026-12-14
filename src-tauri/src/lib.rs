@@ -203,6 +203,28 @@ pub struct LoadSessionRequest {
     pub session_path: String,
 }
 
+/// Recover from a saved session: load session, verify source, recover entry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverFromSessionRequest {
+    pub image_path: Option<String>,
+    pub device_id: Option<String>,
+    pub session_path: String,
+    pub entry_path: String,
+    pub output_path: String,
+    pub report_path: Option<String>,
+    pub operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverFromSessionResult {
+    pub filesystem: String,
+    pub confidence: String,
+    pub bytes_written: u64,
+    pub output_name: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoadSessionResult {
@@ -1230,6 +1252,164 @@ fn load_session_blocking(request: LoadSessionRequest) -> Result<LoadSessionResul
     })
 }
 
+fn recover_from_session_blocking(
+    request: RecoverFromSessionRequest,
+    token: &CancelToken,
+    sink: &mut dyn ProgressSink,
+) -> Result<RecoverFromSessionResult, String> {
+    let session_path = sanitize(&request.session_path, 4096);
+    let entry_path = sanitize(&request.entry_path, 1024);
+    let output_path = sanitize(&request.output_path, 4096);
+    let report_path = request
+        .report_path
+        .map(|p| sanitize(&p, 4096))
+        .filter(|p| !p.is_empty());
+    if session_path.is_empty() {
+        return Err("recover_from_session needs a session path".into());
+    }
+    if entry_path.is_empty() {
+        return Err("recover_from_session needs an entry path from scan".into());
+    }
+    if output_path.is_empty() {
+        return Err("recover_from_session needs an output path".into());
+    }
+    let (dev, sources, kind) = open_source(
+        request.image_path,
+        request.device_id,
+        "recover_from_session",
+    )?;
+    let session_file = check_not_source(&sources, &session_path, kind)?;
+    let session = mdrs_engine::session::load_session(&session_file)
+        .map_err(|e| format!("cannot load session: {e}"))?;
+    mdrs_engine::session::verify_source(dev.as_ref(), &session)
+        .map_err(|e| format!("session refused: {e}"))?;
+    let (out_dir, out_name) = output_dest(&output_path)?;
+    ensure_no_conflict(&sources, &out_dir, &out_name, kind)?;
+    let report_file: Option<PathBuf> = match &report_path {
+        Some(rp) => {
+            let (rdir, rname) = output_dest(rp)?;
+            ensure_no_conflict(&sources, &rdir, &rname, kind)?;
+            if rdir.join(&rname) == out_dir.join(&out_name) {
+                return Err("report file must differ from the recovery output".into());
+            }
+            Some(rdir.join(&rname))
+        }
+        None => None,
+    };
+    let entry = session
+        .entries
+        .iter()
+        .find(|e| e.path == entry_path)
+        .ok_or_else(|| "path not found in session".to_string())?;
+    let out_file_path = out_dir.join(&out_name);
+    let mut out_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out_file_path)
+        .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
+    let bytes_written = if entry.fs == mdrs_engine::session::SessionFs::Carve {
+        let kind = entry
+            .carve_kind
+            .ok_or_else(|| "session carve entry missing kind".to_string())?;
+        let hit = mdrs_engine::carve::CarveResult {
+            offset: entry.carve_offset,
+            size: entry.size,
+            kind,
+        };
+        let mut control = Control::new(token, sink);
+        let n = mdrs_engine::carve::extract_carve_with_control(
+            dev.as_ref(),
+            &hit,
+            &mut out_file,
+            &mut control,
+        );
+        match n {
+            Ok(n) if n == entry.size => n,
+            Ok(n) => {
+                let _ = std::fs::remove_file(&out_file_path);
+                return Err(sanitize(
+                    &format!("size mismatch: wrote {n}, expected {}", entry.size),
+                    512,
+                ));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_file_path);
+                return Err(sanitize(&format!("recover failed: {e}"), 512));
+            }
+        }
+    } else {
+        let target = open_target(dev.as_ref())?;
+        let fs_matches = matches!(
+            (entry.fs, &target),
+            (mdrs_engine::session::SessionFs::Fat32, Target::Fat32(_))
+                | (mdrs_engine::session::SessionFs::ExFat, Target::ExFat(_))
+                | (mdrs_engine::session::SessionFs::Ntfs, Target::Ntfs(_))
+        );
+        if !fs_matches {
+            let _ = std::fs::remove_file(&out_file_path);
+            return Err("session entry filesystem does not match source".into());
+        }
+        let sr = mdrs_engine::scan_types::ScanResult {
+            path: entry.path.clone(),
+            size: entry.size,
+            first_cluster: entry.first_cluster,
+            is_deleted: entry.is_deleted,
+            confidence: entry.confidence,
+        };
+        let mut control = Control::new(token, sink);
+        let n = recover_entry(dev.as_ref(), &target, &sr, &mut out_file, &mut control)?;
+        if n != entry.size {
+            let _ = std::fs::remove_file(&out_file_path);
+            return Err(sanitize(
+                &format!("size mismatch: wrote {n}, expected {}", entry.size),
+                512,
+            ));
+        }
+        n
+    };
+    if let Some(report_file) = &report_file {
+        let (size, sha256) = if out_file_path.exists() {
+            let size = std::fs::metadata(&out_file_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let sha = mdrs_engine::report::sha256_of_file(&out_file_path)
+                .map_err(|e| format!("report failed: {e}"))?;
+            (size, sha)
+        } else {
+            (0, String::new())
+        };
+        let error = if token.is_cancelled() {
+            Some("CANCELLED".to_string())
+        } else {
+            None
+        };
+        mdrs_engine::report::append_report(
+            report_file,
+            &mdrs_engine::report::ReportEntry {
+                source_path: sanitize(&sources[0].display().to_string(), 512),
+                output_path: out_file_path.display().to_string(),
+                size,
+                sha256,
+                label: mdrs_engine::report::confidence_label(entry.confidence),
+                error,
+            },
+        )
+        .map_err(|e| format!("report failed: {e}"))?;
+    }
+    Ok(RecoverFromSessionResult {
+        filesystem: match entry.fs {
+            mdrs_engine::session::SessionFs::Fat32 => "fat32",
+            mdrs_engine::session::SessionFs::ExFat => "exfat",
+            mdrs_engine::session::SessionFs::Ntfs => "ntfs",
+            mdrs_engine::session::SessionFs::Carve => "carve",
+        }
+        .to_string(),
+        confidence: mdrs_engine::report::confidence_label(entry.confidence).to_string(),
+        bytes_written,
+        output_name: sanitize(&out_name.to_string_lossy(), 256),
+    })
+}
+
 #[tauri::command]
 async fn save_session(
     app: AppHandle,
@@ -1258,6 +1438,27 @@ async fn load_session(request: LoadSessionRequest) -> Result<LoadSessionResult, 
         .map_err(|e| format!("load_session task failed: {e}"))?
 }
 
+#[tauri::command]
+async fn recover_from_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: RecoverFromSessionRequest,
+) -> Result<RecoverFromSessionResult, String> {
+    let (operation_id, token) = begin_operation(&state, request.operation_id.clone());
+    let sink = TauriProgressSink {
+        app: app.clone(),
+        operation_id: operation_id.clone(),
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let mut sink = sink;
+        recover_from_session_blocking(request, &token, &mut sink)
+    })
+    .await
+    .map_err(|e| format!("recover_from_session task failed: {e}"))?;
+    state.unregister(&operation_id);
+    result
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -1271,7 +1472,8 @@ pub fn run() {
             extract_carve,
             session_info,
             save_session,
-            load_session
+            load_session,
+            recover_from_session
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1695,5 +1897,149 @@ mod tests {
         std::fs::remove_file(&other).ok();
         std::fs::remove_file(&sess).ok();
         assert!(err.contains("session refused"), "{err}");
+    }
+
+    #[test]
+    fn recover_from_session_refuses_source_mismatch() {
+        let token = CancelToken::new();
+        let src = std::env::temp_dir().join(format!("mdrs-rfs-src-{}", std::process::id()));
+        let other = std::env::temp_dir().join(format!("mdrs-rfs-other-{}", std::process::id()));
+        let sess = std::env::temp_dir().join(format!("mdrs-rfs-sess-{}", std::process::id()));
+        let out = std::env::temp_dir().join(format!("mdrs-rfs-out-{}", std::process::id()));
+        std::fs::write(&src, vec![1u8; 4096]).unwrap();
+        std::fs::write(&other, vec![2u8; 4096]).unwrap();
+        let dev = FileDevice::open(&src).unwrap();
+        let session = mdrs_engine::session::session_from_scan(
+            &dev,
+            mdrs_engine::session::SessionFs::Fat32,
+            &[mdrs_engine::scan_types::ScanResult {
+                path: "/a.txt".into(),
+                size: 10,
+                first_cluster: 2,
+                is_deleted: false,
+                confidence: Confidence::Live,
+            }],
+        )
+        .unwrap();
+        mdrs_engine::session::save_session(&sess, &session).unwrap();
+        let req = RecoverFromSessionRequest {
+            image_path: Some(other.to_string_lossy().into_owned()),
+            device_id: None,
+            session_path: sess.to_string_lossy().into_owned(),
+            entry_path: "/a.txt".into(),
+            output_path: out.to_string_lossy().into_owned(),
+            report_path: None,
+            operation_id: None,
+        };
+        let err = recover_from_session_blocking(req, &token, &mut mdrs_engine::control::NoopSink)
+            .unwrap_err();
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&other).ok();
+        std::fs::remove_file(&sess).ok();
+        assert!(err.contains("session refused"), "{err}");
+    }
+
+    #[test]
+    fn recover_from_session_refuses_destination_collision() {
+        let token = CancelToken::new();
+        let src = std::env::temp_dir().join(format!("mdrs-rfs-src2-{}", std::process::id()));
+        let sess = std::env::temp_dir().join(format!("mdrs-rfs-sess2-{}", std::process::id()));
+        std::fs::write(&src, vec![3u8; 4096]).unwrap();
+        let dev = FileDevice::open(&src).unwrap();
+        let session = mdrs_engine::session::session_from_scan(
+            &dev,
+            mdrs_engine::session::SessionFs::Fat32,
+            &[mdrs_engine::scan_types::ScanResult {
+                path: "/b.txt".into(),
+                size: 10,
+                first_cluster: 3,
+                is_deleted: false,
+                confidence: Confidence::Live,
+            }],
+        )
+        .unwrap();
+        mdrs_engine::session::save_session(&sess, &session).unwrap();
+        let req = RecoverFromSessionRequest {
+            image_path: Some(src.to_string_lossy().into_owned()),
+            device_id: None,
+            session_path: sess.to_string_lossy().into_owned(),
+            entry_path: "/b.txt".into(),
+            output_path: src.to_string_lossy().into_owned(),
+            report_path: None,
+            operation_id: None,
+        };
+        let err = recover_from_session_blocking(req, &token, &mut mdrs_engine::control::NoopSink)
+            .unwrap_err();
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&sess).ok();
+        assert!(err.contains("conflicts with the source image"), "{err}");
+    }
+
+    #[test]
+    fn recover_from_session_success() {
+        let token = CancelToken::new();
+        let src = std::env::temp_dir().join(format!("mdrs-rfs-src3-{}", std::process::id()));
+        let sess = std::env::temp_dir().join(format!("mdrs-rfs-sess3-{}", std::process::id()));
+        let out = std::env::temp_dir().join(format!("mdrs-rfs-out3-{}", std::process::id()));
+        // Use a valid FAT32 image (51200 bytes = 100 sectors)
+        let mut fat32_img = vec![0u8; 100 * 512];
+        fat32_img[11..13].copy_from_slice(&512u16.to_le_bytes());
+        fat32_img[13] = 1;
+        fat32_img[14..16].copy_from_slice(&32u16.to_le_bytes());
+        fat32_img[16] = 2;
+        fat32_img[32..36].copy_from_slice(&(100u32).to_le_bytes());
+        fat32_img[36..40].copy_from_slice(&1u32.to_le_bytes());
+        fat32_img[44..48].copy_from_slice(&2u32.to_le_bytes());
+        fat32_img[82..90].copy_from_slice(b"FAT32   ");
+        fat32_img[510] = 0x55;
+        fat32_img[511] = 0xAA;
+        let fat_off = 32 * 512;
+        for c in 2..=5u32 {
+            let o = fat_off + (c as usize) * 4;
+            fat32_img[o..o + 4].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+        }
+        let root = 34 * 512;
+        fat32_img[root..root + 11].copy_from_slice(b"LIVE    TXT");
+        fat32_img[root + 11] = 0x20;
+        fat32_img[root + 20..root + 22].copy_from_slice(&((5u32 >> 16) as u16).to_le_bytes());
+        fat32_img[root + 26..root + 28].copy_from_slice(&((5u32 & 0xFFFF) as u16).to_le_bytes());
+        fat32_img[root + 28..root + 32].copy_from_slice(&5u32.to_le_bytes());
+        let data = 34 * 512 + (5 - 2) * 512;
+        fat32_img[data..data + 10].copy_from_slice(b"0123456789");
+        std::fs::write(&src, fat32_img).unwrap();
+        let dev = FileDevice::open(&src).unwrap();
+        let session = mdrs_engine::session::session_from_scan(
+            &dev,
+            mdrs_engine::session::SessionFs::Fat32,
+            &[mdrs_engine::scan_types::ScanResult {
+                path: "/LIVE.TXT".into(),
+                size: 10,
+                first_cluster: 5,
+                is_deleted: false,
+                confidence: Confidence::Live,
+            }],
+        )
+        .unwrap();
+        mdrs_engine::session::save_session(&sess, &session).unwrap();
+        let req = RecoverFromSessionRequest {
+            image_path: Some(src.to_string_lossy().into_owned()),
+            device_id: None,
+            session_path: sess.to_string_lossy().into_owned(),
+            entry_path: "/LIVE.TXT".into(),
+            output_path: out.to_string_lossy().into_owned(),
+            report_path: None,
+            operation_id: None,
+        };
+        let res = recover_from_session_blocking(req, &token, &mut mdrs_engine::control::NoopSink);
+        std::fs::remove_file(&src).ok();
+        std::fs::remove_file(&sess).ok();
+        if out.exists() {
+            std::fs::remove_file(&out).ok();
+        }
+        assert!(res.is_ok(), "{res:?}");
+        let info = res.unwrap();
+        assert_eq!(info.filesystem, "fat32");
+        assert_eq!(info.confidence, "LIVE");
+        assert_eq!(info.bytes_written, 10);
     }
 }

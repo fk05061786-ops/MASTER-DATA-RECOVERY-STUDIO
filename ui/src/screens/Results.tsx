@@ -17,6 +17,13 @@ interface LoadSessionResult extends SessionInfo {
   verified: boolean;
 }
 
+interface RecoverFromSessionResult {
+  filesystem: string;
+  confidence: string;
+  bytesWritten: number;
+  outputName: string;
+}
+
 type Source = "device" | "image";
 
 export function Results() {
@@ -31,6 +38,12 @@ export function Results() {
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [verified, setVerified] = useState<LoadSessionResult | null>(null);
+  const [recovering, setRecovering] = useState(false);
+  const [recoverError, setRecoverError] = useState<string | null>(null);
+  const [recoverResult, setRecoverResult] = useState<RecoverFromSessionResult | null>(null);
+  const [selectedEntryPath, setSelectedEntryPath] = useState("");
+  const [outputPath, setOutputPath] = useState("");
+  const [reportPath, setReportPath] = useState("");
 
   async function loadSummary() {
     setLoading(true);
@@ -65,6 +78,33 @@ export function Results() {
       setVerifyError(e instanceof Error ? e.message : String(e));
     } finally {
       setVerifying(false);
+    }
+  }
+
+  async function runRecoverFromSession() {
+    if (!selectedEntryPath.trim() || !outputPath.trim()) return;
+    setRecovering(true);
+    setRecoverError(null);
+    setRecoverResult(null);
+    try {
+      const base =
+        source === "device"
+          ? { deviceId: deviceId || null, imagePath: null }
+          : { imagePath: imagePath || null, deviceId: null };
+      const res = await invoke<RecoverFromSessionResult>("recover_from_session", {
+        request: {
+          ...base,
+          sessionPath: sessionPath.trim(),
+          entryPath: selectedEntryPath.trim(),
+          outputPath: outputPath.trim(),
+          reportPath: reportPath.trim() || null,
+        },
+      });
+      setRecoverResult(res);
+    } catch (e) {
+      setRecoverError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRecovering(false);
     }
   }
 
@@ -166,6 +206,63 @@ export function Results() {
               {verified.live}, best-effort {verified.bestEffort}, carved {verified.carved},
               deleted {verified.deleted})
             </p>
+          )}
+          {verified && (
+            <>
+              <h2>Recover from verified session</h2>
+              <p>
+                Select an entry path from the session to recover. The output file must not exist
+                yet and must not be on the source image/device.
+              </p>
+              <p>
+                <input
+                  type="text"
+                  value={selectedEntryPath}
+                  onChange={(e) => setSelectedEntryPath(e.target.value)}
+                  placeholder="Entry path from session (e.g. /dir/file.txt)"
+                  size={48}
+                />
+              </p>
+              <p>
+                <input
+                  type="text"
+                  value={outputPath}
+                  onChange={(e) => setOutputPath(e.target.value)}
+                  placeholder="Destination file path (new file)"
+                  size={48}
+                />
+              </p>
+              <p>
+                <input
+                  type="text"
+                  value={reportPath}
+                  onChange={(e) => setReportPath(e.target.value)}
+                  placeholder="Report file path (optional, appended)"
+                  size={48}
+                />
+              </p>
+              <button
+                type="button"
+                onClick={runRecoverFromSession}
+                disabled={
+                  recovering ||
+                  !selectedEntryPath.trim() ||
+                  !outputPath.trim() ||
+                  !sessionPath.trim() ||
+                  (source === "device" ? !deviceId : !imagePath.trim())
+                }
+              >
+                {recovering ? "Recovering…" : "Recover from session"}
+              </button>
+              {recoverError && <p className="error">Error: {recoverError}</p>}
+              {recoverResult && (
+                <p>
+                  Wrote {formatBytes(recoverResult.bytesWritten)} to {recoverResult.outputName} (
+                  {recoverResult.filesystem}, {recoverResult.confidence}
+                  {recoverResult.confidence === "Live" ? "" : " — UNVERIFIED"})
+                </p>
+              )}
+            </>
           )}
         </>
       )}
