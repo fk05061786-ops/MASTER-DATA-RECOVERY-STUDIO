@@ -56,7 +56,7 @@ impl<'a, 'c, 'd> Walker<'a, 'c, 'd> {
             self.out.push(ScanResult {
                 path,
                 size: e.size as u64,
-                first_cluster: e.first_cluster,
+                first_cluster: u64::from(e.first_cluster),
                 is_deleted: e.is_deleted,
                 confidence: if e.is_deleted {
                     Confidence::BestEffortGuess

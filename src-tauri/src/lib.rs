@@ -44,7 +44,7 @@ pub struct ScanRequest {
 pub struct ScanEntryInfo {
     pub path: String,
     pub size_bytes: u64,
-    pub first_cluster: u32,
+    pub first_cluster: u64,
     pub deleted: bool,
     pub confidence: String,
 }

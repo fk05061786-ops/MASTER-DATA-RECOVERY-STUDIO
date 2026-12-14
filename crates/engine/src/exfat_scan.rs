@@ -54,7 +54,7 @@ impl<'a, 'c, 'd> Walker<'a, 'c, 'd> {
             self.out.push(ScanResult {
                 path,
                 size: e.size,
-                first_cluster: e.first_cluster,
+                first_cluster: u64::from(e.first_cluster),
                 is_deleted: e.is_deleted,
                 // Live requires a verified set checksum and (when an up-case
                 // table was available) a matching name hash.

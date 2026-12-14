@@ -18,7 +18,8 @@ pub struct ScanResult {
     pub path: String,
     /// u64 not u32: exFAT allows files >4 GiB; FAT32 sizes always fit in u32.
     pub size: u64,
-    pub first_cluster: u32,
+    /// u64: NTFS data-run LCNs can exceed u32; FAT/exFAT values always fit.
+    pub first_cluster: u64,
     pub is_deleted: bool,
     pub confidence: Confidence,
 }

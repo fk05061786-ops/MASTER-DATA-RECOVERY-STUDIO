@@ -19,10 +19,14 @@ const MAX_ATTRIBUTES: usize = 64;
 const MAX_DATA_RUNS: usize = 4096;
 /// Hard cap on attribute-list entries to bound corrupt-record work.
 const MAX_ATTR_LIST_ENTRIES: usize = 256;
-/// Attribute-header flag bits (offset +0x0C) whose $DATA cannot be read as plain
-/// bytes: any compression format (low byte) or encryption. Sparse (0x8000) is
-/// fine — its holes are ordinary `lcn: None` runs.
+/// Attribute-header flag bits (offset +0x0C) whose auxiliary data cannot be
+/// read as plain bytes: any compression format (low byte) or encryption.
+/// Sparse (0x8000) is fine — its holes are ordinary `lcn: None` runs.
 const ATTR_FLAG_UNSUPPORTED_MASK: u16 = 0x00FF | 0x4000;
+/// Encrypted $DATA is always refused.
+const ATTR_FLAG_ENCRYPTED: u16 = 0x4000;
+/// LZNT1 compression format in the low flag byte (non-resident data only).
+const ATTR_FLAG_COMPRESSION_LZNT1: u16 = 0x0001;
 
 /// A parsed `$FILE_NAME` attribute.
 #[derive(Debug, PartialEq, Eq)]
@@ -42,6 +46,10 @@ pub struct NtfsData {
     pub runs: Vec<NtfsRun>,
     /// Inline bytes for resident $DATA; `None` for non-resident.
     pub resident: Option<Vec<u8>>,
+    /// LZNT1-compressed (non-resident only); encrypted data never parses.
+    pub compressed: bool,
+    /// Compression-unit exponent from the attribute header (0 = default).
+    pub compression_unit_size: u16,
 }
 
 /// One data-run entry: cluster count and optional starting LCN (None = sparse).
@@ -200,6 +208,9 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
         let non_res = b[pos + 8];
         let name_len = b[pos + 9];
         let attr_flags = le16(&b, pos + 0x0C);
+        let data_format = attr_flags & 0x00FF;
+        let data_supported = attr_flags & ATTR_FLAG_ENCRYPTED == 0
+            && (data_format == 0 || (data_format == ATTR_FLAG_COMPRESSION_LZNT1 && non_res == 1));
 
         if typ == ATTR_ATTRIBUTE_LIST
             && attr_flags & ATTR_FLAG_UNSUPPORTED_MASK == 0
@@ -236,6 +247,8 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                     real_size,
                     runs,
                     resident: None,
+                    compressed: false,
+                    compression_unit_size: 0,
                 });
             }
             // Other non-residency markers: skip.
@@ -279,6 +292,8 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                                 real_size: le64(&b, pos + 0x30),
                                 runs,
                                 resident: None,
+                                compressed: false,
+                                compression_unit_size: 0,
                             });
                         }
                     }
@@ -300,7 +315,7 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
             }
             let content = &b[pos + content_off..pos + content_off + content_len];
             file_names.push(parse_file_name(content)?);
-        } else if typ == ATTR_DATA && attr_flags & ATTR_FLAG_UNSUPPORTED_MASK == 0 {
+        } else if typ == ATTR_DATA && data_supported {
             // A corrupt stream name skips only this attribute; the rest of
             // the record (incl. the unnamed stream) remains usable.
             let stream_name = if name_len == 0 {
@@ -328,6 +343,8 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                     real_size: content_len as u64,
                     runs: vec![],
                     resident: Some(b[pos + content_off..pos + content_off + content_len].to_vec()),
+                    compressed: false,
+                    compression_unit_size: 0,
                 })
             } else if non_res == 1 {
                 if attr_len < 0x40 {
@@ -339,11 +356,14 @@ pub fn parse_record(buf: &[u8], sector_size: u16) -> Result<NtfsRecord, NtfsErro
                 }
                 let real_size = le64(&b, pos + 0x30);
                 let runs = parse_runs(&b[pos + runs_off..pos + attr_len])?;
+                let compressed = data_format == ATTR_FLAG_COMPRESSION_LZNT1;
                 Some(NtfsData {
                     name: stream_name.clone().unwrap_or_default(),
                     real_size,
                     runs,
                     resident: None,
+                    compressed,
+                    compression_unit_size: if compressed { le16(&b, pos + 0x22) } else { 0 },
                 })
             } else {
                 // Other non-residency markers: skip.
@@ -811,9 +831,44 @@ mod tests {
     }
 
     #[test]
-    fn compressed_nonresident_data_is_skipped() {
+    fn compressed_nonresident_data_parses_as_compressed() {
         let mut a = nonres_attr(ATTR_DATA, 100, &[0x11, 0x01, 0x10]);
         a[0x0C..0x0E].copy_from_slice(&1u16.to_le_bytes());
+        a[0x22..0x24].copy_from_slice(&4u16.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[a]);
+        let rec = parse(&body).unwrap();
+        let d = rec.data.unwrap();
+        assert!(d.compressed);
+        assert_eq!(d.compression_unit_size, 4);
+        assert_eq!(d.real_size, 100);
+        assert_eq!(
+            d.runs,
+            vec![NtfsRun {
+                lcn: Some(16),
+                len_clusters: 1
+            }]
+        );
+        assert!(d.resident.is_none());
+    }
+
+    #[test]
+    fn resident_compressed_and_unknown_format_skipped() {
+        let mut a = resident_attr(ATTR_DATA, b"hi");
+        a[0x0C..0x0E].copy_from_slice(&1u16.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[a]);
+        let rec = parse(&body).unwrap();
+        assert!(rec.data.is_none());
+        let mut a = nonres_attr(ATTR_DATA, 100, &[0x11, 0x01, 0x10]);
+        a[0x0C..0x0E].copy_from_slice(&2u16.to_le_bytes());
+        let body = build_record(0x01, 1, 0, &[a]);
+        let rec = parse(&body).unwrap();
+        assert!(rec.data.is_none());
+    }
+
+    #[test]
+    fn encrypted_lznt1_nonresident_data_is_skipped() {
+        let mut a = nonres_attr(ATTR_DATA, 100, &[0x11, 0x01, 0x10]);
+        a[0x0C..0x0E].copy_from_slice(&0x4001u16.to_le_bytes());
         let body = build_record(0x01, 1, 0, &[a]);
         let rec = parse(&body).unwrap();
         assert!(rec.data.is_none());
@@ -988,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn compressed_named_stream_is_skipped() {
+    fn resident_compressed_named_stream_is_skipped() {
         let mut a = named_resident_attr("alt", b"xy");
         a[0x0C..0x0E].copy_from_slice(&1u16.to_le_bytes());
         let body = build_record(0x01, 1, 0, &[a]);

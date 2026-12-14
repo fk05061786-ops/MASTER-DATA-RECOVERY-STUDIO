@@ -4,7 +4,7 @@
 
 use crate::control::{CancelToken, Control, NoopSink, Progress};
 use crate::ntfs::NtfsBootSector;
-use crate::ntfs_mft::{NtfsData, NtfsRecord};
+use crate::ntfs_mft::{NtfsData, NtfsRecord, NtfsRun};
 use mdrs_ports::{DeviceError, ReadOnlyDevice};
 use std::fmt;
 use std::io::Write;
@@ -19,6 +19,7 @@ pub enum RecoverError {
     RunOutOfBounds,
     Output(String),
     Cancelled,
+    Lznt1(crate::lznt1::Lznt1Error),
 }
 
 impl fmt::Display for RecoverError {
@@ -32,6 +33,7 @@ impl fmt::Display for RecoverError {
             RecoverError::RunOutOfBounds => write!(f, "data run outside volume"),
             RecoverError::Output(m) => write!(f, "output: {m}"),
             RecoverError::Cancelled => write!(f, "cancelled"),
+            RecoverError::Lznt1(e) => write!(f, "lznt1: {e}"),
         }
     }
 }
@@ -41,6 +43,12 @@ impl std::error::Error for RecoverError {}
 impl From<DeviceError> for RecoverError {
     fn from(e: DeviceError) -> Self {
         RecoverError::Device(e)
+    }
+}
+
+impl From<crate::lznt1::Lznt1Error> for RecoverError {
+    fn from(e: crate::lznt1::Lznt1Error) -> Self {
+        RecoverError::Lznt1(e)
     }
 }
 
@@ -306,6 +314,9 @@ fn recover_data(
             .map_err(|e| RecoverError::Output(e.to_string()))?;
         return Ok(data.real_size);
     }
+    if data.compressed {
+        return recover_compressed_data(dev, data, out, control, cs, total_clusters);
+    }
     if data.real_size == 0 {
         return Ok(0);
     }
@@ -390,6 +401,165 @@ fn recover_data(
     Ok(data.real_size)
 }
 
+/// LZNT1-compressed non-resident extraction. The runlist spans the real
+/// (uncompressed) VCN space: each compression unit is stored raw (all
+/// clusters present), compressed (a real prefix, then a hole), or sparse
+/// (hole first, reads as zeros). Any other layout is refused during
+/// validation, before the first write.
+fn recover_compressed_data(
+    dev: &dyn ReadOnlyDevice,
+    data: &NtfsData,
+    out: &mut dyn Write,
+    control: &mut Control<'_>,
+    cs: u64,
+    total_clusters: u64,
+) -> Result<u64, RecoverError> {
+    let exp = data.compression_unit_size;
+    if exp > 6 {
+        return Err(RecoverError::Invalid("lznt1 compression unit too large"));
+    }
+    let unit_clusters: u64 = if exp == 0 { 16 } else { 1u64 << exp };
+    let unit_bytes = unit_clusters
+        .checked_mul(cs)
+        .ok_or(RecoverError::Invalid("lznt1 unit overflow"))?;
+    if unit_bytes == 0 || unit_bytes > crate::lznt1::MAX_BLOCK_OUTPUT as u64 {
+        return Err(RecoverError::Invalid("lznt1 unit size out of range"));
+    }
+    if data.real_size == 0 {
+        return Ok(0);
+    }
+    let needed_vcns = data.real_size.div_ceil(cs);
+    // Validation: run bounds, coverage, and per-unit layout (real prefix
+    // then holes) — all before the first write.
+    let mut covered: u64 = 0;
+    let mut pos_in_block: u64 = 0;
+    let mut hole_seen = false;
+    for run in &data.runs {
+        if covered >= needed_vcns {
+            break;
+        }
+        if run.len_clusters == 0 {
+            return Err(RecoverError::Invalid("data run length"));
+        }
+        if let Some(lcn) = run.lcn {
+            let end = lcn
+                .checked_add(run.len_clusters)
+                .ok_or(RecoverError::RunOutOfBounds)?;
+            if end > total_clusters {
+                return Err(RecoverError::RunOutOfBounds);
+            }
+            if lcn.checked_mul(cs).is_none() {
+                return Err(RecoverError::RunOutOfBounds);
+            }
+        }
+        let mut take = run.len_clusters.min(needed_vcns - covered);
+        while take > 0 {
+            let seg = take.min(unit_clusters - pos_in_block);
+            if run.lcn.is_some() && hole_seen {
+                return Err(RecoverError::Invalid("lznt1 block layout"));
+            }
+            if run.lcn.is_none() {
+                hole_seen = true;
+            }
+            pos_in_block += seg;
+            covered += seg;
+            take -= seg;
+            if pos_in_block == unit_clusters {
+                pos_in_block = 0;
+                hole_seen = false;
+            }
+        }
+    }
+    if covered < needed_vcns {
+        return Err(RecoverError::RunsExhausted);
+    }
+
+    let mut block_buf = vec![0u8; unit_bytes as usize];
+    let zero_buf = vec![0u8; unit_bytes as usize];
+    let mut cursor = VcnCursor {
+        runs: &data.runs,
+        idx: 0,
+        off: 0,
+    };
+    let mut real_pos: u64 = 0;
+    while real_pos < data.real_size {
+        if control.token.is_cancelled() {
+            return Err(RecoverError::Cancelled);
+        }
+        let block_len = unit_bytes.min(data.real_size - real_pos);
+        let is_final = real_pos + unit_bytes >= data.real_size;
+        let mut prefix: u64 = 0;
+        let mut exhausted = false;
+        for k in 0..unit_clusters {
+            match cursor.next_lcn() {
+                Some(Some(lcn)) => {
+                    let abs = lcn.checked_mul(cs).ok_or(RecoverError::RunOutOfBounds)?;
+                    let start = (k * cs) as usize;
+                    dev.read_at(abs, &mut block_buf[start..start + cs as usize])?;
+                    prefix += 1;
+                }
+                Some(None) => break,
+                None => {
+                    exhausted = true;
+                    break;
+                }
+            }
+        }
+        if !exhausted && prefix < unit_clusters {
+            // Consume the rest of this unit's VCNs to keep the cursor aligned.
+            for _ in prefix + 1..unit_clusters {
+                let _ = cursor.next_lcn();
+            }
+        }
+        if prefix == 0 {
+            out.write_all(&zero_buf[..block_len as usize])
+                .map_err(|e| RecoverError::Output(e.to_string()))?;
+        } else if prefix == unit_clusters {
+            out.write_all(&block_buf[..block_len as usize])
+                .map_err(|e| RecoverError::Output(e.to_string()))?;
+        } else {
+            let input = &block_buf[..(prefix * cs) as usize];
+            let mut decoded = vec![0u8; block_len as usize];
+            let produced = crate::lznt1::decompress_block(input, &mut decoded)?;
+            if (produced as u64) < block_len && !is_final {
+                return Err(RecoverError::Invalid("lznt1 block short"));
+            }
+            out.write_all(&decoded)
+                .map_err(|e| RecoverError::Output(e.to_string()))?;
+        }
+        real_pos += block_len;
+        control.progress(Progress {
+            stage: "recover",
+            done: real_pos,
+            total: data.real_size,
+            bad_bytes: 0,
+        });
+    }
+    Ok(data.real_size)
+}
+
+struct VcnCursor<'a> {
+    runs: &'a [NtfsRun],
+    idx: usize,
+    off: u64,
+}
+
+impl VcnCursor<'_> {
+    /// Next cluster's LCN: `Some(Some(lcn))` real, `Some(None)` sparse
+    /// hole, `None` when the runlist is exhausted.
+    fn next_lcn(&mut self) -> Option<Option<u64>> {
+        while self.idx < self.runs.len() && self.off >= self.runs[self.idx].len_clusters {
+            self.idx += 1;
+            self.off = 0;
+        }
+        self.runs.get(self.idx).map(|r| {
+            let lcn = r.lcn.map(|base| base + self.off);
+            self.off += 1;
+            lcn
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +631,8 @@ mod tests {
                 real_size: 4,
                 runs: vec![],
                 resident: Some(b"kid!".to_vec()),
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -478,6 +650,8 @@ mod tests {
                 real_size: 4,
                 runs: vec![],
                 resident: Some(b"kid!".to_vec()),
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -495,6 +669,8 @@ mod tests {
                 real_size: 5,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -514,6 +690,8 @@ mod tests {
                 real_size: 600,
                 runs: vec![run(Some(10), 1), run(Some(20), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -534,6 +712,8 @@ mod tests {
                 real_size: 600,
                 runs: vec![run(None, 1), run(Some(20), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -553,6 +733,8 @@ mod tests {
                 real_size: 5,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -571,6 +753,8 @@ mod tests {
                 real_size: 1000,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -591,6 +775,8 @@ mod tests {
                 real_size: 10,
                 runs: vec![run(Some(600), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -611,6 +797,8 @@ mod tests {
                 real_size: MAX_RECOVER_BYTES + 1,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -632,6 +820,8 @@ mod tests {
                 real_size: 10,
                 runs,
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -664,6 +854,8 @@ mod tests {
                 real_size: 1,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         rec.is_dir = true;
@@ -685,6 +877,8 @@ mod tests {
                 real_size: 1,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         rec.base_index = 7;
@@ -706,6 +900,8 @@ mod tests {
                 real_size: 0,
                 runs: vec![],
                 resident: Some(vec![]),
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -719,6 +915,8 @@ mod tests {
                 real_size: 0,
                 runs: vec![],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut out = Vec::new();
@@ -736,6 +934,8 @@ mod tests {
                 real_size: 2,
                 runs: vec![],
                 resident: Some(b"hi".to_vec()),
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let mut w = FailWriter;
@@ -770,6 +970,8 @@ mod tests {
             real_size: 5,
             runs: vec![],
             resident: Some(b"inl!!".to_vec()),
+            compressed: false,
+            compression_unit_size: 0,
         }));
         let mut out = Vec::new();
         assert_eq!(
@@ -787,6 +989,8 @@ mod tests {
             real_size: 5,
             runs: vec![run(Some(200), 1)],
             resident: None,
+            compressed: false,
+            compression_unit_size: 0,
         }));
         table[1].as_mut().unwrap().base_index = 0;
         let mut out = Vec::new();
@@ -828,6 +1032,8 @@ mod tests {
             real_size: bytes.len() as u64,
             runs: vec![],
             resident: Some(bytes.to_vec()),
+            compressed: false,
+            compression_unit_size: 0,
         }
     }
 
@@ -908,6 +1114,8 @@ mod tests {
                     real_size,
                     runs,
                     resident,
+                    compressed: false,
+                    compression_unit_size: 0,
                 }),
             );
             let mut out = Vec::new();
@@ -927,6 +1135,8 @@ mod tests {
                 real_size: 5,
                 runs: vec![run(Some(200), 1)],
                 resident: None,
+                compressed: false,
+                compression_unit_size: 0,
             }),
         );
         let token = crate::control::CancelToken::new();
@@ -941,6 +1151,120 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, RecoverError::Cancelled);
+        assert!(out.is_empty());
+    }
+
+    fn lznt1_data(real_size: u64, runs: Vec<NtfsRun>) -> NtfsData {
+        NtfsData {
+            name: String::new(),
+            real_size,
+            runs,
+            resident: None,
+            compressed: true,
+            compression_unit_size: 4,
+        }
+    }
+
+    fn literal_block(text: &[u8]) -> Vec<u8> {
+        // One compressed sub-block of literal tokens, chunked 8 per tag.
+        let mut payload = Vec::new();
+        for chunk in text.chunks(8) {
+            payload.push(0u8);
+            payload.extend_from_slice(chunk);
+        }
+        let total = payload.len() + 2;
+        let hdr = ((total - 3) as u16 & 0x0FFF) | 0x8000;
+        let mut v = hdr.to_le_bytes().to_vec();
+        v.extend_from_slice(&payload);
+        v.extend_from_slice(&[0, 0]);
+        v
+    }
+
+    #[test]
+    fn compressed_block_recovers_via_lznt1() {
+        let dev = image(&[(10, &literal_block(b"hello world!"))]);
+        let rec = record(
+            true,
+            Some(lznt1_data(12, vec![run(Some(10), 1), run(None, 15)])),
+        );
+        let mut out = Vec::new();
+        let n = recover_live(&dev, &bs(), &rec, &mut out).unwrap();
+        assert_eq!(n, 12);
+        assert_eq!(out, b"hello world!");
+    }
+
+    #[test]
+    fn compressed_raw_block_copied_verbatim() {
+        let pattern: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let dev = image(&[(20, &pattern)]);
+        let rec = record(true, Some(lznt1_data(8192, vec![run(Some(20), 16)])));
+        let mut out = Vec::new();
+        let n = recover_live(&dev, &bs(), &rec, &mut out).unwrap();
+        assert_eq!(n, 8192);
+        assert_eq!(out, pattern);
+    }
+
+    #[test]
+    fn compressed_sparse_block_zero_filled() {
+        let dev = image(&[]);
+        let rec = record(true, Some(lznt1_data(8192, vec![run(None, 16)])));
+        let mut out = Vec::new();
+        let n = recover_live(&dev, &bs(), &rec, &mut out).unwrap();
+        assert_eq!(n, 8192);
+        assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn compressed_bomb_block_rejected_before_write() {
+        // Two 6-byte sub-blocks each expanding to 4096 bytes, but the file
+        // is only 4097 bytes: the second must be refused, nothing written.
+        let mut stamp = vec![0x03u8, 0x80, 0x02, b'A', 0xFC, 0x0F];
+        stamp.extend_from_slice(&[0x03, 0x80, 0x02, b'A', 0xFC, 0x0F]);
+        let dev = image(&[(10, &stamp)]);
+        let rec = record(
+            true,
+            Some(lznt1_data(4097, vec![run(Some(10), 1), run(None, 15)])),
+        );
+        let mut out = Vec::new();
+        let err = recover_live(&dev, &bs(), &rec, &mut out).unwrap_err();
+        assert!(matches!(err, RecoverError::Lznt1(_)), "{err:?}");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn compressed_short_nonfinal_block_rejected() {
+        // First unit decompresses to only 4096 of 8192 bytes; not the final
+        // unit, so the shortfall is corruption, not EOF padding.
+        let stamp = [0x03u8, 0x80, 0x02, b'A', 0xFC, 0x0F];
+        let dev = image(&[(10, &stamp)]);
+        let rec = record(
+            true,
+            Some(lznt1_data(
+                12288,
+                vec![
+                    run(Some(10), 1),
+                    run(None, 15),
+                    run(Some(30), 1),
+                    run(None, 15),
+                ],
+            )),
+        );
+        let mut out = Vec::new();
+        let err = recover_live(&dev, &bs(), &rec, &mut out).unwrap_err();
+        assert_eq!(err, RecoverError::Invalid("lznt1 block short"));
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn compressed_hole_then_real_layout_rejected() {
+        let dev = image(&[(10, b"data")]);
+        let rec = record(
+            true,
+            Some(lznt1_data(8192, vec![run(None, 1), run(Some(10), 15)])),
+        );
+        let mut out = Vec::new();
+        let err = recover_live(&dev, &bs(), &rec, &mut out).unwrap_err();
+        assert_eq!(err, RecoverError::Invalid("lznt1 block layout"));
         assert!(out.is_empty());
     }
 }

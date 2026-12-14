@@ -593,7 +593,6 @@ fn collect_entries_with_control(
             let size = data.map(|d| d.real_size).unwrap_or(name.size);
             let first_cluster = data
                 .and_then(|d| d.runs.iter().find_map(|r| r.lcn))
-                .and_then(|l| u32::try_from(l).ok())
                 .unwrap_or(0);
             out.push((
                 ScanResult {
@@ -613,12 +612,7 @@ fn collect_entries_with_control(
                 if out.len() >= MAX_ENTRIES {
                     return Ok(out);
                 }
-                let sfc = stream
-                    .runs
-                    .iter()
-                    .find_map(|r| r.lcn)
-                    .and_then(|l| u32::try_from(l).ok())
-                    .unwrap_or(0);
+                let sfc = stream.runs.iter().find_map(|r| r.lcn).unwrap_or(0);
                 out.push((
                     ScanResult {
                         path: format!("{}:{}", path, stream.name),
@@ -690,7 +684,6 @@ fn collect_entries_with_control(
             let size = data.map(|d| d.real_size).unwrap_or(entry.size);
             let first_cluster = data
                 .and_then(|d| d.runs.iter().find_map(|r| r.lcn))
-                .and_then(|l| u32::try_from(l).ok())
                 .unwrap_or(0);
             out.push((
                 ScanResult {
@@ -711,12 +704,7 @@ fn collect_entries_with_control(
                 if emitted.contains(&spath) {
                     continue;
                 }
-                let sfc = stream
-                    .runs
-                    .iter()
-                    .find_map(|r| r.lcn)
-                    .and_then(|l| u32::try_from(l).ok())
-                    .unwrap_or(0);
+                let sfc = stream.runs.iter().find_map(|r| r.lcn).unwrap_or(0);
                 out.push((
                     ScanResult {
                         path: spath.clone(),

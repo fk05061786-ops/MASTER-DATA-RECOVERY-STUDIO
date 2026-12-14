@@ -81,7 +81,7 @@ pub struct SessionEntry {
     pub fs: SessionFs,
     pub confidence: Confidence,
     pub size: u64,
-    pub first_cluster: u32,
+    pub first_cluster: u64,
     pub carve_offset: u64,
     pub carve_kind: Option<CarveKind>,
     pub is_deleted: bool,
@@ -267,8 +267,7 @@ fn parse_entry(line: &str) -> Result<SessionEntry, SessionError> {
         fs,
         confidence,
         size: parse_u64(f[2])?,
-        first_cluster: u32::try_from(parse_u64(f[3])?)
-            .map_err(|_| SessionError::Invalid("entry first_cluster"))?,
+        first_cluster: parse_u64(f[3])?,
         carve_offset: parse_u64(f[4])?,
         carve_kind,
         is_deleted,
@@ -469,6 +468,26 @@ mod tests {
         let inflated = session_to_text(&s).replace("entries 0", "entries 100001");
         assert!(parse_session(&inflated).is_err());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn first_cluster_u64_round_trip() {
+        let dev = MemoryDevice::new(vec![0u8; 16]);
+        let big = (1u64 << 40) + 5;
+        let s = session_from_scan(
+            &dev,
+            SessionFs::Fat32,
+            &[ScanResult {
+                path: "/x".into(),
+                size: 1,
+                first_cluster: big,
+                is_deleted: false,
+                confidence: Confidence::Live,
+            }],
+        )
+        .unwrap();
+        let back = parse_session(&session_to_text(&s)).unwrap();
+        assert_eq!(back.entries[0].first_cluster, big);
     }
 
     #[test]

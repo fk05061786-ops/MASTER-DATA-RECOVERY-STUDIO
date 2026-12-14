@@ -9,7 +9,8 @@ separate, non-existing file; recovered deleted files are never claimed verified.
 non-resident data, including $DATA located in extension records via
 `$ATTRIBUTE_LIST`). Deleted NTFS files reuse their retained runlist and are
 always reported best-effort/unverified — never treat them as verified.
-Compressed/encrypted data is not supported. Files reachable only through a
+LZNT1-compressed NTFS data is recovered with bounded decompression;
+encrypted data is refused. Files reachable only through a
 directory index ($I30) are also listed; deleted ones stay unverified.
 Named $DATA streams are listed and recovered with `path:stream` syntax.
 `image` copies a whole image/device read-only to a new file with a resumable

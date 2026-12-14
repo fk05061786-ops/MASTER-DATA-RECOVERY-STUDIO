@@ -10,7 +10,7 @@ use std::io::Write;
 pub enum RecoverError {
     Device(DeviceError),
     Geometry,
-    InvalidCluster(u32),
+    InvalidCluster(u64),
     BadClusterInChain(u32),
     ChainLoop,
     ChainTooShort,
@@ -77,7 +77,7 @@ fn geometry(bs: &Fat32BootSector) -> Result<Geometry, RecoverError> {
 
 fn cluster_offset(g: &Geometry, c: u32) -> Result<u64, RecoverError> {
     if c < 2 || c as u64 > g.cluster_count as u64 + 1 {
-        return Err(RecoverError::InvalidCluster(c));
+        return Err(RecoverError::InvalidCluster(u64::from(c)));
     }
     Ok(g.data_start + (c as u64 - 2) * g.cluster_bytes)
 }
@@ -85,7 +85,7 @@ fn cluster_offset(g: &Geometry, c: u32) -> Result<u64, RecoverError> {
 fn read_fat_entry(dev: &dyn ReadOnlyDevice, g: &Geometry, c: u32) -> Result<u32, RecoverError> {
     let rel = c as u64 * 4;
     if rel + 4 > g.fat_bytes {
-        return Err(RecoverError::InvalidCluster(c));
+        return Err(RecoverError::InvalidCluster(u64::from(c)));
     }
     let mut b = [0u8; 4];
     dev.read_at(g.fat_start + rel, &mut b)?;
@@ -166,7 +166,7 @@ fn copy_clusters(
 pub fn recover_live(
     dev: &dyn ReadOnlyDevice,
     bs: &Fat32BootSector,
-    first: u32,
+    first: u64,
     size: u32,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
@@ -184,7 +184,7 @@ pub fn recover_live(
 pub fn recover_live_with_control(
     dev: &dyn ReadOnlyDevice,
     bs: &Fat32BootSector,
-    first: u32,
+    first: u64,
     size: u32,
     out: &mut dyn Write,
     control: &mut Control<'_>,
@@ -197,6 +197,7 @@ pub fn recover_live_with_control(
     if size > g.cluster_count as u64 * g.cluster_bytes {
         return Err(RecoverError::SizeTooLarge);
     }
+    let first = u32::try_from(first).map_err(|_| RecoverError::InvalidCluster(first))?;
     let chain = follow_chain(dev, bs, first)?;
     let need = size.div_ceil(g.cluster_bytes);
     if (chain.len() as u64) < need {
@@ -211,7 +212,7 @@ pub fn recover_live_with_control(
 pub fn recover_deleted_contiguous_guess(
     dev: &dyn ReadOnlyDevice,
     bs: &Fat32BootSector,
-    first: u32,
+    first: u64,
     size: u32,
     out: &mut dyn Write,
 ) -> Result<u64, RecoverError> {
@@ -228,7 +229,7 @@ pub fn recover_deleted_contiguous_guess(
 pub fn recover_deleted_with_control(
     dev: &dyn ReadOnlyDevice,
     bs: &Fat32BootSector,
-    first: u32,
+    first: u64,
     size: u32,
     out: &mut dyn Write,
     control: &mut Control<'_>,
@@ -242,10 +243,11 @@ pub fn recover_deleted_with_control(
         return Err(RecoverError::SizeTooLarge);
     }
     let need = size.div_ceil(g.cluster_bytes);
-    let last = (first as u64)
+    let last = first
         .checked_add(need - 1)
         .and_then(|v| u32::try_from(v).ok())
         .ok_or(RecoverError::InvalidCluster(first))?;
+    let first = u32::try_from(first).map_err(|_| RecoverError::InvalidCluster(first))?;
     cluster_offset(&g, first)?;
     cluster_offset(&g, last)?;
     copy_clusters(dev, &g, first..=last, size, out, control)
@@ -396,7 +398,7 @@ mod tests {
         for start in 0..200u32 {
             let _ = follow_chain(&dev, &bs, start);
             let mut out = Vec::new();
-            let _ = recover_live(&dev, &bs, start, 5000, &mut out);
+            let _ = recover_live(&dev, &bs, u64::from(start), 5000, &mut out);
         }
     }
 
