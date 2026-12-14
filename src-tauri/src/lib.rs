@@ -1642,7 +1642,7 @@ mod tests {
     fn save_session_unknown_filesystem_refused() {
         let token = CancelToken::new();
         let src = std::env::temp_dir().join(format!("mdrs-sess-junk-{}", std::process::id()));
-        std::fs::write(&src, b"definitely not a filesystem").unwrap();
+        std::fs::write(&src, vec![0u8; 4096]).unwrap();
         let sess = {
             let mut p = src.clone();
             p.set_file_name("junk.session");
