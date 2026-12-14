@@ -1,18 +1,14 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import type { DeviceInfo } from "../types";
 
-export interface DeviceInfo {
-  id: string;
-  name: string;
-  sizeBytes: number | null;
-  kind: string;
-  parentId: string | null;
-  removable: boolean | null;
-}
-
-function inTauri(): boolean {
+export function inTauri(): boolean {
   // Tauri 2 exposes IPC internals (not `__TAURI__`, which needs withGlobalTauri).
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 export function useDevices() {
@@ -21,25 +17,23 @@ export function useDevices() {
   const [error, setError] = useState<string | null>(null);
   const isTauri = inTauri();
 
-  useEffect(() => {
-    if (!isTauri) return;
-    let mounted = true;
-    (async () => {
-      setLoading(true);
-      setError(null);
-      try {
-        const result = await invoke<DeviceInfo[]>("list_devices");
-        if (mounted) setDevices(result);
-      } catch (e) {
-        if (mounted) setError(e instanceof Error ? e.message : String(e));
-      } finally {
-        if (mounted) setLoading(false);
-      }
-    })();
-    return () => {
-      mounted = false;
-    };
-  }, [isTauri]);
+  const refresh = useCallback(async () => {
+    if (!inTauri()) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await invoke<DeviceInfo[]>("list_devices");
+      setDevices(result);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
-  return { devices, loading, error, isTauri };
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  return { devices, loading, error, isTauri, refresh };
 }

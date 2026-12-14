@@ -1,61 +1,76 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { formatBytes } from "../types";
-import { useDevices } from "../hooks/useDevices";
+import { SourcePicker, sourceReady, type SourceControls } from "../components/SourcePicker";
+import { errorText, useDevices } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
+import { carveExtension, joinPath } from "../lib/paths";
+import { loadPrefs } from "../lib/prefs";
+import {
+  formatBytes,
+  selectionFields,
+  type CarveHitInfo,
+  type CarveResultInfo,
+  type ExtractCarveResultInfo,
+} from "../types";
 
-interface CarveHit {
-  offset: number;
-  size: number;
-  kind: string;
+interface CarveProps {
+  sourceProps: SourceControls;
 }
 
-interface CarveResult {
-  hits: CarveHit[];
-}
+const KINDS = ["png", "jpeg", "pdf"] as const;
+type CarveKindFilter = (typeof KINDS)[number];
 
-interface ExtractResult {
-  offset: number;
-  size: number;
-  kind: string;
-  bytesWritten: number;
-  outputName: string;
-}
-
-type Source = "device" | "image";
-
-export function Carve() {
+export function Carve({ sourceProps }: CarveProps) {
   const { devices, isTauri } = useDevices();
   const { progress, begin, end, cancel } = useOperation(isTauri);
-  const [source, setSource] = useState<Source>("device");
-  const [deviceId, setDeviceId] = useState("");
-  const [imagePath, setImagePath] = useState("");
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<CarveResult | null>(null);
-  const [selectedOffset, setSelectedOffset] = useState<number | null>(null);
+  const [result, setResult] = useState<CarveResultInfo | null>(null);
+  const [kindFilter, setKindFilter] = useState<Record<CarveKindFilter, boolean>>({
+    png: true,
+    jpeg: true,
+    pdf: true,
+  });
+  const [destFolder, setDestFolder] = useState(() => loadPrefs().defaultDestFolder);
+  const [selectedHit, setSelectedHit] = useState<CarveHitInfo | null>(null);
   const [extractOutput, setExtractOutput] = useState("");
   const [extracting, setExtracting] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
-  const [extractResult, setExtractResult] = useState<ExtractResult | null>(null);
+  const [extractResult, setExtractResult] = useState<ExtractCarveResultInfo | null>(null);
+
+  const ready = sourceReady(sourceProps.kind, sourceProps.deviceId, sourceProps.imagePath);
+
+  function outputFor(hit: CarveHitInfo, folder: string): string {
+    const name = `carved-${hit.offset}.${carveExtension(hit.kind)}`;
+    return folder.trim() ? joinPath(folder, name) : name;
+  }
+
+  function selectHit(hit: CarveHitInfo) {
+    setSelectedHit(hit);
+    setExtractOutput(outputFor(hit, destFolder));
+  }
+
+  function changeDestFolder(folder: string) {
+    setDestFolder(folder);
+    if (selectedHit) setExtractOutput(outputFor(selectedHit, folder));
+  }
 
   async function runCarve() {
     const operationId = begin();
     setRunning(true);
     setError(null);
     setResult(null);
-    setSelectedOffset(null);
+    setSelectedHit(null);
+    setExtractOutput("");
     setExtractError(null);
     setExtractResult(null);
     try {
-      const request =
-        source === "device"
-          ? { deviceId: deviceId || null, imagePath: null, operationId }
-          : { imagePath: imagePath || null, deviceId: null, operationId };
-      const res = await invoke<CarveResult>("carve", { request });
+      const res = await invoke<CarveResultInfo>("carve", {
+        request: { ...selectionFields(sourceProps), operationId },
+      });
       setResult(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       end(operationId);
       setRunning(false);
@@ -63,27 +78,23 @@ export function Carve() {
   }
 
   async function runExtract() {
-    if (selectedOffset === null) return;
+    if (!selectedHit) return;
     const operationId = begin();
     setExtracting(true);
     setExtractError(null);
     setExtractResult(null);
     try {
-      const base =
-        source === "device"
-          ? { deviceId: deviceId || null, imagePath: null }
-          : { imagePath: imagePath || null, deviceId: null };
-      const res = await invoke<ExtractResult>("extract_carve", {
+      const res = await invoke<ExtractCarveResultInfo>("extract_carve", {
         request: {
-          ...base,
-          offset: selectedOffset,
+          ...selectionFields(sourceProps),
+          offset: selectedHit.offset,
           outputPath: extractOutput.trim(),
           operationId,
         },
       });
       setExtractResult(res);
     } catch (e) {
-      setExtractError(e instanceof Error ? e.message : String(e));
+      setExtractError(errorText(e));
     } finally {
       end(operationId);
       setExtracting(false);
@@ -94,12 +105,21 @@ export function Carve() {
     return (
       <section>
         <h1>Carve</h1>
-        <p className="empty-state">Not connected to engine yet (run in Tauri to carve)</p>
+        <p className="empty-state">
+          Not connected to the engine (run in the desktop app to carve).
+        </p>
       </section>
     );
   }
 
-  const sourceReady = source === "device" ? !!deviceId : !!imagePath.trim();
+  const visibleHits = result
+    ? result.hits.filter(
+        (h) =>
+          (h.kind === "png" && kindFilter.png) ||
+          (h.kind === "jpeg" && kindFilter.jpeg) ||
+          (h.kind === "pdf" && kindFilter.pdf),
+      )
+    : [];
 
   return (
     <section>
@@ -108,51 +128,23 @@ export function Carve() {
         Read-only deep scan for PNG/JPEG/PDF signatures across the whole source. Nothing is
         written by this listing step.
       </p>
-      <label>
-        <input
-          type="radio"
-          name="carvesource"
-          checked={source === "device"}
-          onChange={() => setSource("device")}
-        />{" "}
-        Device
-      </label>{" "}
-      <label>
-        <input
-          type="radio"
-          name="carvesource"
-          checked={source === "image"}
-          onChange={() => setSource("image")}
-        />{" "}
-        Image file
-      </label>
-      {source === "device" ? (
-        <p>
-          <select value={deviceId} onChange={(e) => setDeviceId(e.target.value)}>
-            <option value="">Select a device…</option>
-            {devices.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name} ({d.id})
-              </option>
-            ))}
-          </select>
-        </p>
-      ) : (
-        <p>
-          <input
-            type="text"
-            value={imagePath}
-            onChange={(e) => setImagePath(e.target.value)}
-            placeholder="Path to disk image (.img)"
-            size={48}
-          />
-        </p>
-      )}
-      <button
-        type="button"
-        onClick={runCarve}
-        disabled={running || extracting || !sourceReady}
-      >
+      <SourcePicker idPrefix="carve" {...sourceProps} devices={devices} />
+      <p>
+        {KINDS.map((k) => (
+          <label key={k}>
+            <input
+              type="checkbox"
+              checked={kindFilter[k]}
+              onChange={(e) => setKindFilter((f) => ({ ...f, [k]: e.target.checked }))}
+            />{" "}
+            {k.toUpperCase()}{" "}
+          </label>
+        ))}
+        <span className="warn-note">
+          Display filter only — the backend scans for all three signatures.
+        </span>
+      </p>
+      <button type="button" onClick={() => void runCarve()} disabled={running || extracting || !ready}>
         {running ? "Carving…" : "Start deep scan"}
       </button>{" "}
       {(running || extracting) && (
@@ -168,9 +160,11 @@ export function Carve() {
       {error && <p className="error">Error: {error}</p>}
       {result && (
         <>
-          <p>{result.hits.length} carved hits</p>
-          {result.hits.length === 0 ? (
-            <p className="empty-state">No signature hits found</p>
+          <p>
+            {visibleHits.length} of {result.hits.length} carved hits shown
+          </p>
+          {visibleHits.length === 0 ? (
+            <p className="empty-state">No signature hits found (check the filters above)</p>
           ) : (
             <table className="device-table">
               <thead>
@@ -178,47 +172,61 @@ export function Carve() {
                   <th>Offset</th>
                   <th>Size</th>
                   <th>Kind</th>
+                  <th>Status</th>
                 </tr>
               </thead>
               <tbody>
-                {result.hits.map((h) => (
+                {visibleHits.map((h) => (
                   <tr
                     key={h.offset}
-                    onClick={() => setSelectedOffset(h.offset)}
+                    onClick={() => selectHit(h)}
                     style={
-                      h.offset === selectedOffset ? { outline: "2px solid #2563eb" } : undefined
+                      selectedHit?.offset === h.offset ? { outline: "2px solid #2563eb" } : undefined
                     }
                   >
                     <td>{h.offset}</td>
                     <td>{formatBytes(h.size)}</td>
                     <td>{h.kind}</td>
+                    <td>Carved — UNVERIFIED</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           )}
-          <p className="sample-note">
+          <p className="warn-note">
             Carved hits are signature-based and UNVERIFIED — false positives and fragments are
             possible.
           </p>
           <h2>Extract selected hit</h2>
           <p>
-            Selected offset: {selectedOffset ?? "(click a row above)"}. Output must be a new
-            file, not on the source.
+            Selected:{" "}
+            {selectedHit
+              ? `${selectedHit.kind} at offset ${selectedHit.offset}`
+              : "(click a row above)"}
+            . Output must be a new file, not on the source.
+          </p>
+          <p>
+            <input
+              type="text"
+              value={destFolder}
+              onChange={(e) => changeDestFolder(e.target.value)}
+              placeholder="Destination folder"
+              size={52}
+            />
           </p>
           <p>
             <input
               type="text"
               value={extractOutput}
               onChange={(e) => setExtractOutput(e.target.value)}
-              placeholder="Destination file path (new file)"
-              size={48}
+              placeholder="Output file path (new file)"
+              size={52}
             />
           </p>
           <button
             type="button"
-            onClick={runExtract}
-            disabled={extracting || running || selectedOffset === null || !extractOutput.trim()}
+            onClick={() => void runExtract()}
+            disabled={extracting || running || !selectedHit || !extractOutput.trim()}
           >
             {extracting ? "Extracting…" : "Extract hit"}
           </button>

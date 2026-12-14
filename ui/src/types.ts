@@ -1,27 +1,134 @@
 /**
- * Data the UI renders. Everything here is layout-only for M5 Step 1:
- * no engine connection exists yet, so device data defaults to empty.
+ * Wire types mirroring the Rust structs in `src-tauri/src/lib.rs`
+ * (serde camelCase). Keep in sync with the backend: fields the backend
+ * does not send (e.g. a per-device filesystem, encrypted/compressed
+ * flags on scan entries) are deliberately absent — the UI must not
+ * invent them.
  */
+
+/** Keep in step with `ui/package.json`, `src-tauri/Cargo.toml`, `tauri.conf.json`. */
+export const APP_VERSION = "0.1.0";
 
 export interface DeviceInfo {
-  /** Stable engine/discovery id (e.g. from `mdrs-cli list`). */
   id: string;
-  /** Human-readable device name/model. */
   name: string;
-  /** Total size in bytes. */
-  sizeBytes: number;
-  /** Detected filesystem label, e.g. "NTFS", "exFAT", "FAT32", "unknown". */
-  filesystem: string;
+  sizeBytes: number | null;
+  /** "disk" | "partition" (backend `kind`). */
+  kind: string;
+  parentId: string | null;
+  removable: boolean | null;
 }
 
-/**
- * Clearly-labelled sample rows for layout testing ONLY.
- * Never presented as real devices; the toggle defaults to off.
- */
-export const SAMPLE_DEVICES: DeviceInfo[] = [
-  { id: "sample-0", name: "Sample Disk 0 (not real)", sizeBytes: 512_110_190_592, filesystem: "NTFS" },
-  { id: "sample-1", name: "Sample USB 1 (not real)", sizeBytes: 62_914_560_000, filesystem: "exFAT" },
-];
+export interface ScanEntryInfo {
+  path: string;
+  sizeBytes: number;
+  firstCluster: number;
+  deleted: boolean;
+  /** "Live" | "BestEffortGuess" | "Carved". */
+  confidence: string;
+}
+
+export interface ScanResultInfo {
+  filesystem: string;
+  entries: ScanEntryInfo[];
+}
+
+export interface RecoverResultInfo {
+  filesystem: string;
+  confidence: string;
+  bytesWritten: number;
+  outputName: string;
+}
+
+export interface ProgressEvent {
+  operationId: string;
+  stage: string;
+  done: number;
+  total: number;
+  badBytes: number;
+}
+
+export interface BadRangeInfo {
+  offset: number;
+  length: number;
+}
+
+export interface ImageResultInfo {
+  totalBytes: number;
+  goodBytes: number;
+  badBytes: number;
+  badRanges: BadRangeInfo[];
+  resumedFrom: number;
+  verdict: string;
+  outputName: string;
+  mapName: string;
+}
+
+export interface CarveHitInfo {
+  offset: number;
+  size: number;
+  /** "png" | "jpeg" | "pdf". */
+  kind: string;
+}
+
+export interface CarveResultInfo {
+  hits: CarveHitInfo[];
+}
+
+export interface ExtractCarveResultInfo {
+  offset: number;
+  size: number;
+  kind: string;
+  bytesWritten: number;
+  outputName: string;
+}
+
+export interface SessionInfoResult {
+  filesystem: string;
+  sourceSize: number;
+  entryCount: number;
+  live: number;
+  bestEffort: number;
+  carved: number;
+  deleted: number;
+}
+
+export interface SaveSessionResult {
+  filesystem: string;
+  entryCount: number;
+  sourceSize: number;
+  sessionName: string;
+}
+
+export interface LoadSessionResult extends SessionInfoResult {
+  verified: boolean;
+}
+
+export interface RecoverFromSessionResult {
+  filesystem: string;
+  confidence: string;
+  bytesWritten: number;
+  outputName: string;
+}
+
+/** Which source a screen operates on: exactly one is sent to the backend. */
+export type SourceKind = "device" | "image";
+
+export interface SourceSelection {
+  kind: SourceKind;
+  deviceId: string;
+  imagePath: string;
+}
+
+/** Backend request source fields: exactly one of deviceId/imagePath set. */
+export function selectionFields(sel: SourceSelection): {
+  deviceId: string | null;
+  imagePath: string | null;
+} {
+  return sel.kind === "device"
+    ? { deviceId: sel.deviceId || null, imagePath: null }
+    : { deviceId: null, imagePath: sel.imagePath.trim() || null };
+}
 
 export function formatBytes(n: number): string {
   if (n === 0) return "0 B";

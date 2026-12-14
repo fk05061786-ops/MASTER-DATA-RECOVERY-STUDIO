@@ -1,33 +1,24 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { formatBytes } from "../types";
-import { useDevices } from "../hooks/useDevices";
+import { SourcePicker, sourceReady, type SourceControls } from "../components/SourcePicker";
+import { errorText, useDevices } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
+import { formatBytes, selectionFields, type ImageResultInfo } from "../types";
 
-interface ImageResult {
-  totalBytes: number;
-  goodBytes: number;
-  badBytes: number;
-  badRanges: { offset: number; length: number }[];
-  resumedFrom: number;
-  verdict: string;
-  outputName: string;
-  mapName: string;
+interface ImageProps {
+  sourceProps: SourceControls;
 }
 
-type Source = "device" | "image";
-
-export function Image() {
+export function Image({ sourceProps }: ImageProps) {
   const { devices, isTauri } = useDevices();
   const { progress, begin, end, cancel } = useOperation(isTauri);
-  const [source, setSource] = useState<Source>("device");
-  const [deviceId, setDeviceId] = useState("");
-  const [imagePath, setImagePath] = useState("");
   const [outputPath, setOutputPath] = useState("");
   const [mapPath, setMapPath] = useState("");
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<ImageResult | null>(null);
+  const [result, setResult] = useState<ImageResultInfo | null>(null);
+
+  const ready = sourceReady(sourceProps.kind, sourceProps.deviceId, sourceProps.imagePath);
 
   async function runImage() {
     const operationId = begin();
@@ -35,13 +26,9 @@ export function Image() {
     setError(null);
     setResult(null);
     try {
-      const base =
-        source === "device"
-          ? { deviceId: deviceId || null, imagePath: null }
-          : { imagePath: imagePath || null, deviceId: null };
-      const res = await invoke<ImageResult>("create_image", {
+      const res = await invoke<ImageResultInfo>("create_image", {
         request: {
-          ...base,
+          ...selectionFields(sourceProps),
           outputPath: outputPath.trim(),
           mapPath: mapPath.trim() || null,
           operationId,
@@ -49,7 +36,7 @@ export function Image() {
       });
       setResult(res);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorText(e));
     } finally {
       end(operationId);
       setRunning(false);
@@ -60,12 +47,17 @@ export function Image() {
     return (
       <section>
         <h1>Image</h1>
-        <p className="empty-state">Not connected to engine yet (run in Tauri to image)</p>
+        <p className="empty-state">
+          Not connected to the engine (run in the desktop app to image).
+        </p>
       </section>
     );
   }
 
-  const sourceReady = source === "device" ? !!deviceId : !!imagePath.trim();
+  const pct =
+    progress && progress.total > 0
+      ? Math.min(100, Math.floor((progress.done / progress.total) * 100))
+      : null;
 
   return (
     <section>
@@ -75,53 +67,14 @@ export function Image() {
         existing image+map pair to resume). Unreadable sectors are zero-filled and recorded in
         the map.
       </p>
-      <label>
-        <input
-          type="radio"
-          name="imgsource"
-          checked={source === "device"}
-          onChange={() => setSource("device")}
-        />{" "}
-        Device
-      </label>{" "}
-      <label>
-        <input
-          type="radio"
-          name="imgsource"
-          checked={source === "image"}
-          onChange={() => setSource("image")}
-        />{" "}
-        Image file
-      </label>
-      {source === "device" ? (
-        <p>
-          <select value={deviceId} onChange={(e) => setDeviceId(e.target.value)}>
-            <option value="">Select a device…</option>
-            {devices.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name} ({d.id})
-              </option>
-            ))}
-          </select>
-        </p>
-      ) : (
-        <p>
-          <input
-            type="text"
-            value={imagePath}
-            onChange={(e) => setImagePath(e.target.value)}
-            placeholder="Path to source image (.img)"
-            size={48}
-          />
-        </p>
-      )}
+      <SourcePicker idPrefix="image" {...sourceProps} devices={devices} />
       <p>
         <input
           type="text"
           value={outputPath}
           onChange={(e) => setOutputPath(e.target.value)}
-          placeholder="Output image path (new file, not on the source)"
-          size={48}
+          placeholder="Output image path (.img, new file, not on the source)"
+          size={52}
         />
       </p>
       <p>
@@ -130,13 +83,13 @@ export function Image() {
           value={mapPath}
           onChange={(e) => setMapPath(e.target.value)}
           placeholder="Map path (blank = output + .map)"
-          size={48}
+          size={52}
         />
       </p>
       <button
         type="button"
-        onClick={runImage}
-        disabled={running || !sourceReady || !outputPath.trim()}
+        onClick={() => void runImage()}
+        disabled={running || !ready || !outputPath.trim()}
       >
         {running ? "Imaging…" : "Start imaging"}
       </button>{" "}
@@ -146,11 +99,19 @@ export function Image() {
         </button>
       )}
       {running && progress && (
-        <p>
-          {progress.stage}: {formatBytes(progress.done)}
-          {progress.total > 0 ? ` / ${formatBytes(progress.total)}` : ""}
-          {progress.badBytes > 0 ? ` — bad bytes: ${formatBytes(progress.badBytes)}` : ""}
-        </p>
+        <div>
+          <p>
+            {progress.stage}: {formatBytes(progress.done)}
+            {progress.total > 0 ? ` / ${formatBytes(progress.total)}` : ""}
+            {pct !== null ? ` (${pct}%)` : ""}
+            {progress.badBytes > 0 ? ` — bad bytes: ${formatBytes(progress.badBytes)}` : ""}
+          </p>
+          {pct !== null && (
+            <div className="progress-track" aria-hidden="true">
+              <div className="progress-fill" style={{ width: `${pct}%` }} />
+            </div>
+          )}
+        </div>
       )}
       {error && <p className="error">Error: {error}</p>}
       {result && (
@@ -181,7 +142,7 @@ export function Image() {
               </tbody>
             </table>
           )}
-          <p className="sample-note">
+          <p className="warn-note">
             Bad sectors are zero-filled in the image — those bytes are NOT recovered data.
           </p>
         </>
