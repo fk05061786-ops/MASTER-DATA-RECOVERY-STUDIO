@@ -21,6 +21,7 @@ const BACKEND_COMMANDS = [
 
 export function Settings() {
   const [engineStatus, setEngineStatus] = useState<string>("checking…");
+  const [engineOk, setEngineOk] = useState<boolean | null>(null);
   const [destFolder, setDestFolder] = useState(() => loadPrefs().defaultDestFolder);
   const [reportByDefault, setReportByDefault] = useState(() => loadPrefs().reportByDefault);
   const [saved, setSaved] = useState(false);
@@ -28,6 +29,7 @@ export function Settings() {
   useEffect(() => {
     if (!inTauri()) {
       setEngineStatus("not connected (browser preview — run in the desktop app)");
+      setEngineOk(false);
       return;
     }
     let mounted = true;
@@ -38,9 +40,13 @@ export function Settings() {
           setEngineStatus(
             `reachable — read-only discovery returned ${devices.length} device(s); no device was opened`,
           );
+          setEngineOk(true);
         }
       } catch (e) {
-        if (mounted) setEngineStatus(`probe failed: ${errorText(e)}`);
+        if (mounted) {
+          setEngineStatus(`probe failed: ${errorText(e)}`);
+          setEngineOk(false);
+        }
       }
     })();
     return () => {
@@ -56,63 +62,93 @@ export function Settings() {
   return (
     <section>
       <h1>Settings</h1>
-
-      <h2>App &amp; engine</h2>
-      <ul>
-        <li>MASTER DATA RECOVERY STUDIO — UI version {APP_VERSION} (development build, unsigned).</li>
-        <li>Engine status: {engineStatus}</li>
-        <li>
-          Backend commands: {BACKEND_COMMANDS.join(", ")}. The UI talks to the engine only via
-          Tauri <code>invoke</code>; paths are entered as text because this backend has no
-          native file-dialog command.
-        </li>
-      </ul>
-
-      <h2>Read-only safety enforcement</h2>
-      <ul>
-        <li>All sources (devices and image files) are opened read-only by the backend.</li>
-        <li>
-          Outputs are created new (<code>create_new</code>) and refused if they would collide
-          with the source — this covers recovered files, images, maps, reports and sessions.
-        </li>
-        <li>
-          Sessions are refused unless <code>verify_source</code> matches the selected source
-          (size + first-1MiB hash), for both load and recover-from-session.
-        </li>
-        <li>Encrypted NTFS data is refused; LZNT1 decompression is bounds-checked.</li>
-        <li>Long operations stream <code>progress</code> events and support <code>cancel</code>.</li>
-      </ul>
-
-      <h2>Default preferences</h2>
-      <p>
-        <input
-          type="text"
-          value={destFolder}
-          onChange={(e) => {
-            setDestFolder(e.target.value);
-            setSaved(false);
-          }}
-          placeholder="Default destination folder (used on Results and Carve)"
-          size={52}
-        />
+      <p className="section-intro">
+        App and engine information, the read-only safety model, and your default
+        export/report preferences.
       </p>
-      <p>
-        <label>
+
+      <div className="split">
+        <div className="panel">
+          <p className="panel-title">App &amp; engine</p>
+          <div className="kv" style={{ marginBottom: 12 }}>
+            <span className="k">Application</span>
+            <span className="v">
+              MASTER DATA RECOVERY STUDIO — UI v{APP_VERSION}
+              <span className="pill" style={{ marginLeft: 8 }}>
+                DEVELOPMENT · UNSIGNED
+              </span>
+            </span>
+          </div>
+          <div className="kv" style={{ marginBottom: 12 }}>
+            <span className="k">Engine status</span>
+            <span className="v">
+              {engineOk === true && <span className="pill pill-verified">CONNECTED</span>}{" "}
+              {engineOk === false && <span className="pill pill-deleted">OFFLINE</span>}{" "}
+              {engineOk === null && <span className="pill">CHECKING…</span>}{" "}
+              {engineStatus}
+            </span>
+          </div>
+          <div className="kv">
+            <span className="k">Backend commands (Tauri invoke)</span>
+            <span className="v mono" style={{ wordBreak: "break-all" }}>
+              {BACKEND_COMMANDS.join(" · ")}
+            </span>
+          </div>
+          <p style={{ color: "var(--muted)" }}>
+            The UI talks to the engine only via Tauri <code>invoke</code>; paths are entered as
+            text because this backend has no native file-dialog command. The backend
+            re-validates every path (new file, parent must exist, no source collision).
+          </p>
+        </div>
+
+        <div className="panel">
+          <p className="panel-title">Read-only safety enforcement</p>
+          <ul className="safety-list">
+            <li>All sources (devices and image files) are opened <strong>read-only</strong> by the backend.</li>
+            <li>
+              Outputs are created new (<code>create_new</code>) and refused if they would collide
+              with the source — recovered files, images, maps, reports and sessions alike.
+            </li>
+            <li>
+              Sessions are refused unless <code>verify_source</code> matches the selected source
+              (size + first-1MiB hash), for both load and recover-from-session.
+            </li>
+            <li>Encrypted NTFS data is refused; LZNT1 decompression is bounds-checked.</li>
+            <li>Long operations stream <code>progress</code> events and support <code>cancel</code>.</li>
+          </ul>
+
+          <h3>Default preferences</h3>
+          <span className="field-label">Default destination folder</span>
           <input
-            type="checkbox"
-            checked={reportByDefault}
+            type="text"
+            className="mono"
+            value={destFolder}
             onChange={(e) => {
-              setReportByDefault(e.target.checked);
+              setDestFolder(e.target.value);
               setSaved(false);
             }}
-          />{" "}
-          Write a recovery report by default
-        </label>
-      </p>
-      <button type="button" onClick={onSave}>
-        Save preferences
-      </button>
-      {saved && <p>Preferences saved in this app (localStorage).</p>}
+            placeholder="Used on Results and Carve"
+            size={52}
+          />
+          <p>
+            <label>
+              <input
+                type="checkbox"
+                checked={reportByDefault}
+                onChange={(e) => {
+                  setReportByDefault(e.target.checked);
+                  setSaved(false);
+                }}
+              />{" "}
+              Write a recovery report by default (includes per-file SHA-256)
+            </label>
+          </p>
+          <button type="button" className="primary" onClick={onSave}>
+            Save preferences
+          </button>
+          {saved && <p className="mono" style={{ color: "var(--emerald)" }}>Preferences saved (localStorage).</p>}
+        </div>
+      </div>
     </section>
   );
 }

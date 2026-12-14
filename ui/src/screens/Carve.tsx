@@ -1,6 +1,11 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { SourcePicker, sourceReady, type SourceControls } from "../components/SourcePicker";
+import {
+  SourcePicker,
+  describeSource,
+  sourceReady,
+  type SourceControls,
+} from "../components/SourcePicker";
 import { errorText, useDevices } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { carveExtension, joinPath } from "../lib/paths";
@@ -120,125 +125,189 @@ export function Carve({ sourceProps }: CarveProps) {
           (h.kind === "pdf" && kindFilter.pdf),
       )
     : [];
+  const carvePct =
+    progress && progress.total > 0
+      ? Math.min(100, Math.floor((progress.done / progress.total) * 100))
+      : null;
 
   return (
     <section>
       <h1>Carve</h1>
-      <p>
+      <p className="section-intro">
         Read-only deep scan for PNG/JPEG/PDF signatures across the whole source. Nothing is
-        written by this listing step.
+        written by this listing step. Carved files are <strong>unverified signature hits</strong> —
+        false positives, fragments and embedded thumbnails are possible.
       </p>
-      <SourcePicker idPrefix="carve" {...sourceProps} devices={devices} />
-      <p>
-        {KINDS.map((k) => (
-          <label key={k}>
-            <input
-              type="checkbox"
-              checked={kindFilter[k]}
-              onChange={(e) => setKindFilter((f) => ({ ...f, [k]: e.target.checked }))}
-            />{" "}
-            {k.toUpperCase()}{" "}
-          </label>
-        ))}
-        <span className="warn-note">
-          Display filter only — the backend scans for all three signatures.
-        </span>
-      </p>
-      <button type="button" onClick={() => void runCarve()} disabled={running || extracting || !ready}>
-        {running ? "Carving…" : "Start deep scan"}
-      </button>{" "}
-      {(running || extracting) && (
-        <button type="button" onClick={() => void cancel()}>
-          Cancel
-        </button>
-      )}
-      {(running || extracting) && progress && (
-        <p>
-          {progress.stage}: {progress.done} hits so far
-        </p>
-      )}
-      {error && <p className="error">Error: {error}</p>}
-      {result && (
-        <>
-          <p>
-            {visibleHits.length} of {result.hits.length} carved hits shown
+
+      <div className="split">
+        <div className="panel">
+          <p className="panel-title">Configuration</p>
+          <div className="source-summary">
+            <span className="mono" style={{ color: "var(--muted)" }}>
+              {describeSource(sourceProps.kind, sourceProps.deviceId, sourceProps.imagePath)}
+            </span>
+            <span className="badge">READ-ONLY PROTECTED</span>
+          </div>
+          <div className="mt">
+            <SourcePicker idPrefix="carve" {...sourceProps} devices={devices} />
+          </div>
+          <span className="field-label">Signature display filter</span>
+          <p className="row" style={{ margin: 0 }}>
+            {KINDS.map((k) => (
+              <label key={k}>
+                <input
+                  type="checkbox"
+                  checked={kindFilter[k]}
+                  onChange={(e) => setKindFilter((f) => ({ ...f, [k]: e.target.checked }))}
+                />{" "}
+                {k.toUpperCase()}
+              </label>
+            ))}
           </p>
-          {visibleHits.length === 0 ? (
-            <p className="empty-state">No signature hits found (check the filters above)</p>
-          ) : (
-            <table className="device-table">
-              <thead>
-                <tr>
-                  <th>Offset</th>
-                  <th>Size</th>
-                  <th>Kind</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleHits.map((h) => (
-                  <tr
-                    key={h.offset}
-                    onClick={() => selectHit(h)}
-                    style={
-                      selectedHit?.offset === h.offset ? { outline: "2px solid #2563eb" } : undefined
-                    }
-                  >
-                    <td>{h.offset}</td>
-                    <td>{formatBytes(h.size)}</td>
-                    <td>{h.kind}</td>
-                    <td>Carved — UNVERIFIED</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <p className="warn-note" style={{ marginTop: 4 }}>
+            Display filter only — the backend scans for all three signatures.
+          </p>
+          <p className="row mt">
+            <button
+              type="button"
+              className="primary cta"
+              onClick={() => void runCarve()}
+              disabled={running || extracting || !ready}
+            >
+              {running ? "Carving…" : "Start deep scan"}
+            </button>
+            {(running || extracting) && (
+              <button type="button" className="danger" onClick={() => void cancel()}>
+                Cancel
+              </button>
+            )}
+          </p>
+          {(running || extracting) && progress && (
+            <div className="mt" aria-live="polite">
+              <div className="progress-track">
+                <div
+                  className="progress-fill"
+                  style={{ width: carvePct !== null ? `${carvePct}%` : "100%" }}
+                />
+              </div>
+              <p className="mono" style={{ color: "var(--muted)" }}>
+                {progress.stage}: {formatBytes(progress.done)}
+                {progress.total > 0 ? ` / ${formatBytes(progress.total)}` : ""} scanned
+                {carvePct !== null ? ` (${carvePct}%)` : ""}
+              </p>
+            </div>
           )}
-          <p className="warn-note">
-            Carved hits are signature-based and UNVERIFIED — false positives and fragments are
-            possible.
-          </p>
-          <h2>Extract selected hit</h2>
+          {error && <p className="error">Error: {error}</p>}
+
+          <h3>Extract selected hit</h3>
           <p>
             Selected:{" "}
-            {selectedHit
-              ? `${selectedHit.kind} at offset ${selectedHit.offset}`
-              : "(click a row above)"}
+            {selectedHit ? (
+              <>
+                <span className="mono">
+                  {selectedHit.kind} @ {selectedHit.offset}
+                </span>{" "}
+                <span className="pill pill-unverified">UNVERIFIED</span>
+              </>
+            ) : (
+              "(click a row on the right)"
+            )}
             . Output must be a new file, not on the source.
           </p>
-          <p>
-            <input
-              type="text"
-              value={destFolder}
-              onChange={(e) => changeDestFolder(e.target.value)}
-              placeholder="Destination folder"
-              size={52}
-            />
+          <span className="field-label">Destination folder</span>
+          <input
+            type="text"
+            className="mono"
+            value={destFolder}
+            onChange={(e) => changeDestFolder(e.target.value)}
+            placeholder="Destination folder"
+            size={52}
+          />
+          <span className="field-label">Output file</span>
+          <input
+            type="text"
+            className="mono"
+            value={extractOutput}
+            onChange={(e) => setExtractOutput(e.target.value)}
+            placeholder="Output file path (new file)"
+            size={52}
+          />
+          <p className="row mt">
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void runExtract()}
+              disabled={extracting || running || !selectedHit || !extractOutput.trim()}
+            >
+              {extracting ? "Extracting…" : "Extract hit"}
+            </button>
           </p>
-          <p>
-            <input
-              type="text"
-              value={extractOutput}
-              onChange={(e) => setExtractOutput(e.target.value)}
-              placeholder="Output file path (new file)"
-              size={52}
-            />
-          </p>
-          <button
-            type="button"
-            onClick={() => void runExtract()}
-            disabled={extracting || running || !selectedHit || !extractOutput.trim()}
-          >
-            {extracting ? "Extracting…" : "Extract hit"}
-          </button>
           {extractError && <p className="error">Error: {extractError}</p>}
           {extractResult && (
             <p>
-              Wrote {formatBytes(extractResult.bytesWritten)} ({extractResult.kind} at offset{" "}
-              {extractResult.offset}) to {extractResult.outputName} — UNVERIFIED signature hit
+              Wrote <span className="mono">{formatBytes(extractResult.bytesWritten)}</span> (
+              {extractResult.kind} at offset <span className="mono">{extractResult.offset}</span>) to{" "}
+              <span className="mono">{extractResult.outputName}</span>{" "}
+              <span className="pill pill-unverified">UNVERIFIED</span>
             </p>
           )}
-        </>
-      )}
+        </div>
+
+        <div className="panel">
+          <p className="panel-title">Carved hits</p>
+          {!result ? (
+            <p className="empty-state">
+              No deep scan yet. Signature hits (offset, size, kind) will be listed here.
+            </p>
+          ) : (
+            <>
+              <p>
+                <span className="mono">{visibleHits.length}</span> of{" "}
+                <span className="mono">{result.hits.length}</span> carved hits shown{" "}
+                <span className="pill pill-unverified">UNVERIFIED SIGNATURE HITS</span>
+              </p>
+              {visibleHits.length === 0 ? (
+                <p className="empty-state">No signature hits found (check the filters)</p>
+              ) : (
+                <div className="table-wrap">
+                  <table className="device-table">
+                    <thead>
+                      <tr>
+                        <th>Offset</th>
+                        <th>Size</th>
+                        <th>Kind</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleHits.map((h) => (
+                        <tr
+                          key={h.offset}
+                          className={
+                            selectedHit?.offset === h.offset ? "clickable row-selected" : "clickable"
+                          }
+                          onClick={() => selectHit(h)}
+                        >
+                          <td className="mono">{h.offset}</td>
+                          <td className="mono">{formatBytes(h.size)}</td>
+                          <td>{h.kind.toUpperCase()}</td>
+                          <td>
+                            <span className="pill pill-unverified">UNVERIFIED</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              <p className="warn-note mt">
+                Carved hits are signature-based and UNVERIFIED — verify contents yourself before
+                trusting an extraction. Extracted output is always written as a new file.
+              </p>
+            </>
+          )}
+        </div>
+      </div>
     </section>
   );
 }

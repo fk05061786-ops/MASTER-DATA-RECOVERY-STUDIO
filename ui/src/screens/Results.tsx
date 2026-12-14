@@ -30,7 +30,7 @@ interface OpLogEntry {
   message: string;
 }
 
-type StateFilter = "all" | "live" | "deleted";
+type ChipFilter = "all" | "live" | "deleted" | "unverified";
 
 export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
   const { devices, isTauri } = useDevices();
@@ -39,8 +39,7 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
 
   // --- scan results / recover state ---
   const [search, setSearch] = useState("");
-  const [stateFilter, setStateFilter] = useState<StateFilter>("all");
-  const [confFilter, setConfFilter] = useState<string>("all");
+  const [chip, setChip] = useState<ChipFilter>("all");
   const [checked, setChecked] = useState<Set<number>>(new Set());
   const [destFolder, setDestFolder] = useState(prefs.defaultDestFolder);
   const [reportEnabled, setReportEnabled] = useState(prefs.reportByDefault);
@@ -49,7 +48,8 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
   const [busyLabel, setBusyLabel] = useState("");
   const [opLog, setOpLog] = useState<OpLogEntry[]>([]);
 
-  // --- session state ---
+  // --- session drawer state ---
+  const [sessionOpen, setSessionOpen] = useState(false);
   const [sessionPath, setSessionPath] = useState("");
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
@@ -63,6 +63,15 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
   const [sessRecoverResult, setSessRecoverResult] = useState<RecoverFromSessionResult | null>(null);
 
   const entries = scanCtx?.result.entries ?? [];
+  const counts = useMemo(
+    () => ({
+      all: entries.length,
+      live: entries.filter((e) => !e.deleted).length,
+      deleted: entries.filter((e) => e.deleted).length,
+      unverified: entries.filter((e) => e.confidence !== "Live").length,
+    }),
+    [entries],
+  );
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return entries
@@ -70,18 +79,32 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
       .filter(({ e }) => {
         if (q && !e.path.toLowerCase().includes(q) && !entryName(e.path).toLowerCase().includes(q))
           return false;
-        if (stateFilter === "live" && e.deleted) return false;
-        if (stateFilter === "deleted" && !e.deleted) return false;
-        if (confFilter !== "all" && e.confidence !== confFilter) return false;
+        if (chip === "live" && e.deleted) return false;
+        if (chip === "deleted" && !e.deleted) return false;
+        if (chip === "unverified" && e.confidence === "Live") return false;
         return true;
       });
-  }, [entries, search, stateFilter, confFilter]);
+  }, [entries, search, chip]);
 
   function toggleChecked(i: number, on: boolean) {
     setChecked((prev) => {
       const next = new Set(prev);
       if (on) next.add(i);
       else next.delete(i);
+      return next;
+    });
+  }
+
+  const allShownChecked =
+    filtered.length > 0 && filtered.every(({ i }) => checked.has(i));
+
+  function toggleSelectAllShown(on: boolean) {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      for (const { i } of filtered) {
+        if (on) next.add(i);
+        else next.delete(i);
+      }
       return next;
     });
   }
@@ -99,6 +122,7 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
     const report = effectiveReportPath();
     const taken = new Set<string>();
     setBusy(true);
+    setSessionOpen(false);
     setOpLog([]);
     setSessionError(null);
     for (let n = 0; n < targets.length; n++) {
@@ -235,6 +259,14 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
     sourceProps.deviceId,
     sourceProps.imagePath,
   );
+  const anyBusy = busy || sessionBusy;
+
+  const chips: { id: ChipFilter; label: string; count: number }[] = [
+    { id: "all", label: "All", count: counts.all },
+    { id: "live", label: "Live", count: counts.live },
+    { id: "deleted", label: "Deleted", count: counts.deleted },
+    { id: "unverified", label: "Unverified", count: counts.unverified },
+  ];
 
   return (
     <section>
@@ -248,98 +280,115 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
       ) : !scanCtx ? (
         <>
           <p className="empty-state">No scan yet in this session.</p>
-          <button type="button" onClick={() => onNavigate("Scan")}>
+          <button type="button" className="primary" onClick={() => onNavigate("Scan")}>
             Go to Scan
           </button>
         </>
       ) : (
         <>
-          <p>
-            Filesystem: {scanCtx.result.filesystem} — {entries.length} entries from{" "}
-            {scanCtx.selection.kind === "device"
-              ? `device ${scanCtx.selection.deviceId}`
-              : scanCtx.selection.imagePath}
+          <p className="row">
+            <span className="pill">{scanCtx.result.filesystem}</span>
+            <span className="pill pill-live">LIVE {counts.live}</span>
+            <span className="pill pill-deleted">DELETED {counts.deleted}</span>
+            <span className="pill pill-unverified">UNVERIFIED {counts.unverified}</span>
+            <span className="mono" style={{ color: "var(--muted)" }}>
+              {scanCtx.selection.kind === "device"
+                ? `device ${scanCtx.selection.deviceId}`
+                : scanCtx.selection.imagePath}
+            </span>
           </p>
-          <div className="filters">
+
+          <div className="filters" role="group" aria-label="Result filters">
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search path or name…"
-              size={28}
+              size={30}
             />
-            <select
-              value={stateFilter}
-              onChange={(e) => setStateFilter(e.target.value as StateFilter)}
-              aria-label="State filter"
-            >
-              <option value="all">All states</option>
-              <option value="live">Live only</option>
-              <option value="deleted">Deleted only</option>
-            </select>
-            <select
-              value={confFilter}
-              onChange={(e) => setConfFilter(e.target.value)}
-              aria-label="Confidence filter"
-            >
-              <option value="all">All confidences</option>
-              <option value="Live">Live</option>
-              <option value="BestEffortGuess">BestEffortGuess</option>
-              <option value="Carved">Carved</option>
-            </select>
-            <button
-              type="button"
-              onClick={() => setChecked(new Set(filtered.map(({ i }) => i)))}
-            >
-              Select all shown
-            </button>
-            <button type="button" onClick={() => setChecked(new Set())}>
+            {chips.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                className={chip === c.id ? "chip active" : "chip"}
+                aria-pressed={chip === c.id}
+                onClick={() => setChip(c.id)}
+              >
+                {c.label} <span className="count">{c.count}</span>
+              </button>
+            ))}
+            <button type="button" className="ghost" onClick={() => setChecked(new Set())}>
               Clear selection
             </button>
           </div>
           <p>
-            Showing {filtered.length} of {entries.length} entries
+            Showing <span className="mono">{filtered.length}</span> of{" "}
+            <span className="mono">{entries.length}</span> entries
             {selectedCount > 0 ? ` — ${selectedCount} selected` : ""}
           </p>
+
           {filtered.length === 0 ? (
             <p className="empty-state">No entries match the current search/filter.</p>
           ) : (
-            <table className="device-table">
-              <thead>
-                <tr>
-                  <th>Recover</th>
-                  <th>Name</th>
-                  <th>Path</th>
-                  <th>Size</th>
-                  <th>Status</th>
-                  <th>Confidence</th>
-                  <th>First cluster</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map(({ e, i }) => (
-                  <tr key={`${i}-${e.path}`}>
-                    <td>
+            <div className="table-wrap tall">
+              <table className="device-table results-table">
+                <thead>
+                  <tr>
+                    <th>
                       <input
                         type="checkbox"
-                        checked={checked.has(i)}
-                        onChange={(ev) => toggleChecked(i, ev.target.checked)}
-                        aria-label={`Select ${e.path}`}
+                        checked={allShownChecked}
+                        onChange={(ev) => toggleSelectAllShown(ev.target.checked)}
+                        aria-label="Select all shown"
                       />
-                    </td>
-                    <td>{entryName(e.path)}</td>
-                    <td>{e.path}</td>
-                    <td>{formatBytes(e.sizeBytes)}</td>
-                    <td>{e.deleted ? "Deleted" : "Live"}</td>
-                    <td>
-                      {e.confidence}
-                      {e.confidence === "Live" ? "" : " (UNVERIFIED)"}
-                    </td>
-                    <td>{e.firstCluster}</td>
+                    </th>
+                    <th>Name</th>
+                    <th>Path</th>
+                    <th>Size</th>
+                    <th>Status</th>
+                    <th>Confidence</th>
+                    <th>First cluster</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {filtered.map(({ e, i }) => (
+                    <tr key={`${i}-${e.path}`}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={checked.has(i)}
+                          onChange={(ev) => toggleChecked(i, ev.target.checked)}
+                          aria-label={`Select ${e.path}`}
+                        />
+                      </td>
+                      <td>{entryName(e.path)}</td>
+                      <td className="path-cell mono">{e.path}</td>
+                      <td className="size-cell mono">{formatBytes(e.sizeBytes)}</td>
+                      <td>
+                        {e.deleted ? (
+                          <span className="pill pill-deleted">DELETED</span>
+                        ) : (
+                          <span className="pill pill-live">LIVE</span>
+                        )}
+                      </td>
+                      <td>
+                        {e.confidence === "Live" ? (
+                          <span className="pill pill-live">LIVE</span>
+                        ) : (
+                          <>
+                            <span className="pill pill-unverified">UNVERIFIED</span>{" "}
+                            <span className="mono" style={{ color: "var(--muted)" }}>
+                              {e.confidence}
+                            </span>
+                          </>
+                        )}
+                      </td>
+                      <td className="cluster-cell mono">{e.firstCluster}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
           <p className="warn-note">
             The backend does not expose per-entry encrypted/compressed flags: encrypted NTFS
@@ -347,220 +396,255 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
             the engine. Deleted and carved entries are unverified guesses.
           </p>
 
-          <h2>Recover</h2>
-          <p>
-            Destination folder (must exist; each file is written new and must not collide with
-            the source — enforced by the backend).
-          </p>
-          <p>
-            <input
-              type="text"
-              value={destFolder}
-              onChange={(e) => setDestFolder(e.target.value)}
-              placeholder="Destination folder path"
-              size={52}
-            />
-          </p>
-          <p>
-            <label>
-              <input
-                type="checkbox"
-                checked={reportEnabled}
-                onChange={(e) => setReportEnabled(e.target.checked)}
-              />{" "}
-              Write recovery report
-            </label>{" "}
-            {reportEnabled && (
+          <div className="action-bar">
+            <p className="panel-title" style={{ marginBottom: 8 }}>
+              Recovery — destination must exist; outputs are created new and refused on source collision
+            </p>
+            <div className="action-bar-row">
               <input
                 type="text"
-                value={reportPath}
-                onChange={(e) => setReportPath(e.target.value)}
-                placeholder={
-                  destFolder.trim()
-                    ? joinPath(destFolder, "mdrs-recovery-report.txt")
-                    : "Report file path (appended)"
-                }
-                size={44}
+                className="mono"
+                value={destFolder}
+                onChange={(e) => setDestFolder(e.target.value)}
+                placeholder="Destination folder path"
               />
+              <label>
+                <input
+                  type="checkbox"
+                  checked={reportEnabled}
+                  onChange={(e) => setReportEnabled(e.target.checked)}
+                />{" "}
+                Recovery report
+              </label>
+              <button
+                type="button"
+                className="primary"
+                onClick={recoverSelected}
+                disabled={anyBusy || selectedCount === 0 || !destFolder.trim()}
+              >
+                Recover Selected ({selectedCount})
+              </button>
+              <button
+                type="button"
+                onClick={recoverAllShown}
+                disabled={anyBusy || filtered.length === 0 || !destFolder.trim()}
+              >
+                Recover All ({filtered.length})
+              </button>
+              {busy && (
+                <button type="button" className="danger" onClick={() => void cancel()}>
+                  Cancel current
+                </button>
+              )}
+            </div>
+            {reportEnabled && (
+              <div className="action-bar-row mt">
+                <input
+                  type="text"
+                  className="mono"
+                  value={reportPath}
+                  onChange={(e) => setReportPath(e.target.value)}
+                  placeholder={
+                    destFolder.trim()
+                      ? joinPath(destFolder, "mdrs-recovery-report.txt")
+                      : "Report file path (appended)"
+                  }
+                />
+              </div>
             )}
-          </p>
-          <button
-            type="button"
-            onClick={recoverSelected}
-            disabled={busy || selectedCount === 0 || !destFolder.trim()}
-          >
-            Recover selected ({selectedCount})
-          </button>{" "}
-          <button
-            type="button"
-            onClick={recoverAllShown}
-            disabled={busy || filtered.length === 0 || !destFolder.trim()}
-          >
-            Recover all shown ({filtered.length})
-          </button>{" "}
-          {busy && (
-            <button type="button" onClick={() => void cancel()}>
-              Cancel current
-            </button>
-          )}
-          {busy && (
-            <p>
-              {busyLabel}
-              {progress ? ` — ${progress.stage} ${progress.done}${progress.total > 0 ? ` / ${progress.total}` : ""}` : ""}
+            <p className="mt" style={{ color: "var(--muted)", marginBottom: 0 }}>
+              Per-file SHA-256 is recorded in the recovery report; the recover result itself
+              returns only size, output name and confidence.
             </p>
-          )}
-          {opLog.length > 0 && (
-            <ul>
-              {opLog.map((l, idx) => (
-                <li key={idx} className={l.ok ? undefined : "error"}>
-                  {l.path}: {l.message}
-                </li>
-              ))}
-            </ul>
-          )}
+            {busy && (
+              <p className="mt" aria-live="polite">
+                {busyLabel}
+                {progress
+                  ? ` — ${progress.stage} ${progress.done}${progress.total > 0 ? ` / ${progress.total}` : ""}`
+                  : ""}
+              </p>
+            )}
+            {opLog.length > 0 && (
+              <ul className="op-log">
+                {opLog.map((l, idx) => (
+                  <li key={idx} className={l.ok ? "ok-path" : "error"}>
+                    {l.path}: {l.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         </>
       )}
 
-      <h2>Session summary &amp; session recovery</h2>
-      {!isTauri ? (
-        <p className="empty-state">Sessions require the desktop app engine.</p>
-      ) : (
-        <>
-          <p>
-            <input
-              type="text"
-              value={sessionPath}
-              onChange={(e) => setSessionPath(e.target.value)}
-              placeholder="Path to a scan session file"
-              size={52}
-            />
-          </p>
-          <p>
-            <button type="button" onClick={() => void loadSummary()} disabled={sessionBusy || !sessionPath.trim()}>
-              Show session info
-            </button>{" "}
-            <button
-              type="button"
-              onClick={() => void saveSession()}
-              disabled={sessionBusy || !sessionPath.trim() || !sessionSourceReady}
-            >
-              Save session for selected source (rescans read-only)
-            </button>
-          </p>
-          {sessionError && <p className="error">Error: {sessionError}</p>}
-          {savedSession && (
-            <p>
-              Saved {savedSession.entryCount} entries ({savedSession.filesystem}, source{" "}
-              {formatBytes(savedSession.sourceSize)}) to {savedSession.sessionName}.
-            </p>
-          )}
-          {info && (
-            <p>
-              Info (source NOT verified): {info.filesystem}, source size{" "}
-              {formatBytes(info.sourceSize)}, {info.entryCount} entries (live {info.live},
-              best-effort {info.bestEffort}, carved {info.carved}, deleted {info.deleted}).
-            </p>
-          )}
-          <SourcePicker idPrefix="results-session" {...sourceProps} devices={devices} />
-          <button
-            type="button"
-            onClick={() => void loadVerified()}
-            disabled={sessionBusy || !sessionPath.trim() || !sessionSourceReady}
-          >
-            {sessionBusy ? "Working…" : "Load & verify session"}
-          </button>
-          {busy && (
-            <button type="button" onClick={() => void cancel()}>
-              Cancel
-            </button>
-          )}
-          {verified && (
-            <p>
-              Source verified — {verified.entryCount} entries ({verified.filesystem}, live{" "}
-              {verified.live}, best-effort {verified.bestEffort}, carved {verified.carved},
-              deleted {verified.deleted}).
-            </p>
-          )}
-          {sessionBusy && progress && (
-            <p>
-              {progress.stage}: {progress.done}
-              {progress.total > 0 ? ` / ${progress.total}` : ""}
-            </p>
-          )}
-          {verified && (
-            <>
-              <h3>Recover from verified session</h3>
-              <p>
-                Output must be a new file, not on the source. The session is re-verified
-                against the source by the backend before recovering.
-              </p>
-              <p>
-                <input
-                  type="text"
-                  value={sessEntryPath}
-                  onChange={(e) => setSessEntryPath(e.target.value)}
-                  placeholder="Entry path from session (e.g. /dir/file.txt)"
-                  size={52}
-                />{" "}
-                {firstChecked && (
-                  <button type="button" onClick={() => setSessEntryPath(firstChecked.e.path)}>
-                    Use first selected scan entry
-                  </button>
-                )}
-              </p>
-              <p>
-                <input
-                  type="text"
-                  value={sessOutputPath}
-                  onChange={(e) => setSessOutputPath(e.target.value)}
-                  placeholder="Destination file path (new file)"
-                  size={52}
-                />
-              </p>
-              <p>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={sessReportEnabled}
-                    onChange={(e) => setSessReportEnabled(e.target.checked)}
-                  />{" "}
-                  Write recovery report
-                </label>{" "}
-                {sessReportEnabled && (
+      <div className="drawer">
+        <button
+          type="button"
+          className="drawer-head"
+          aria-expanded={sessionOpen}
+          onClick={() => setSessionOpen((o) => !o)}
+        >
+          <span>{sessionOpen ? "▾" : "▸"}</span> Session save / load &amp; recover from session
+        </button>
+        {sessionOpen && (
+          <div className="drawer-body">
+            {!isTauri ? (
+              <p className="empty-state">Sessions require the desktop app engine.</p>
+            ) : (
+              <>
+                <span className="field-label">Session file</span>
+                <p>
                   <input
                     type="text"
-                    value={sessReportPath}
-                    onChange={(e) => setSessReportPath(e.target.value)}
-                    placeholder="Report file path (appended)"
-                    size={44}
+                    className="mono"
+                    value={sessionPath}
+                    onChange={(e) => setSessionPath(e.target.value)}
+                    placeholder="Path to a scan session file"
+                    size={52}
                   />
-                )}
-              </p>
-              <button
-                type="button"
-                onClick={() => void runRecoverFromSession()}
-                disabled={
-                  sessionBusy ||
-                  !sessEntryPath.trim() ||
-                  !sessOutputPath.trim() ||
-                  !sessionPath.trim() ||
-                  !sessionSourceReady
-                }
-              >
-                Recover from session
-              </button>
-              {sessRecoverResult && (
-                <p>
-                  Wrote {formatBytes(sessRecoverResult.bytesWritten)} to{" "}
-                  {sessRecoverResult.outputName} ({sessRecoverResult.filesystem},{" "}
-                  {sessRecoverResult.confidence}
-                  {sessRecoverResult.confidence === "Live" ? "" : " — UNVERIFIED"})
                 </p>
-              )}
-            </>
-          )}
-        </>
-      )}
+                <p className="row">
+                  <button type="button" onClick={() => void loadSummary()} disabled={sessionBusy || !sessionPath.trim()}>
+                    Show session info
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void saveSession()}
+                    disabled={sessionBusy || !sessionPath.trim() || !sessionSourceReady}
+                  >
+                    Save session for selected source (rescans read-only)
+                  </button>
+                  {sessionBusy && (
+                    <button type="button" className="danger" onClick={() => void cancel()}>
+                      Cancel
+                    </button>
+                  )}
+                </p>
+                {sessionError && <p className="error">Error: {sessionError}</p>}
+                {sessionBusy && progress && (
+                  <p aria-live="polite">
+                    {progress.stage}: {progress.done}
+                    {progress.total > 0 ? ` / ${progress.total}` : ""}
+                  </p>
+                )}
+                {savedSession && (
+                  <p>
+                    Saved {savedSession.entryCount} entries ({savedSession.filesystem}, source{" "}
+                    {formatBytes(savedSession.sourceSize)}) to{" "}
+                    <span className="mono">{savedSession.sessionName}</span>.
+                  </p>
+                )}
+                {info && (
+                  <p>
+                    <span className="pill">INFO — SOURCE NOT VERIFIED</span>{" "}
+                    {info.filesystem}, source size {formatBytes(info.sourceSize)},{" "}
+                    {info.entryCount} entries (live {info.live}, best-effort {info.bestEffort},
+                    carved {info.carved}, deleted {info.deleted}).
+                  </p>
+                )}
+                <span className="field-label">Source to verify against</span>
+                <SourcePicker idPrefix="results-session" {...sourceProps} devices={devices} />
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => void loadVerified()}
+                  disabled={sessionBusy || !sessionPath.trim() || !sessionSourceReady}
+                >
+                  {sessionBusy ? "Working…" : "Load & verify session"}
+                </button>
+                {verified && (
+                  <p>
+                    {verified.verified ? (
+                      <span className="pill pill-verified">verify_source PASS</span>
+                    ) : (
+                      <span className="pill pill-unverified">NOT VERIFIED</span>
+                    )}{" "}
+                    {verified.entryCount} entries ({verified.filesystem}, live {verified.live},
+                    best-effort {verified.bestEffort}, carved {verified.carved},
+                    deleted {verified.deleted}).
+                  </p>
+                )}
+                {verified && (
+                  <>
+                    <h3>Recover from verified session</h3>
+                    <p>
+                      Output must be a new file, not on the source. The session is re-verified
+                      against the source by the backend before recovering.
+                    </p>
+                    <p>
+                      <input
+                        type="text"
+                        className="mono"
+                        value={sessEntryPath}
+                        onChange={(e) => setSessEntryPath(e.target.value)}
+                        placeholder="Entry path from session (e.g. /dir/file.txt)"
+                        size={52}
+                      />{" "}
+                      {firstChecked && (
+                        <button type="button" onClick={() => setSessEntryPath(firstChecked.e.path)}>
+                          Use first selected scan entry
+                        </button>
+                      )}
+                    </p>
+                    <p>
+                      <input
+                        type="text"
+                        className="mono"
+                        value={sessOutputPath}
+                        onChange={(e) => setSessOutputPath(e.target.value)}
+                        placeholder="Destination file path (new file)"
+                        size={52}
+                      />
+                    </p>
+                    <p>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={sessReportEnabled}
+                          onChange={(e) => setSessReportEnabled(e.target.checked)}
+                        />{" "}
+                        Write recovery report
+                      </label>{" "}
+                      {sessReportEnabled && (
+                        <input
+                          type="text"
+                          className="mono"
+                          value={sessReportPath}
+                          onChange={(e) => setSessReportPath(e.target.value)}
+                          placeholder="Report file path (appended)"
+                          size={44}
+                        />
+                      )}
+                    </p>
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => void runRecoverFromSession()}
+                      disabled={
+                        sessionBusy ||
+                        !sessEntryPath.trim() ||
+                        !sessOutputPath.trim() ||
+                        !sessionPath.trim() ||
+                        !sessionSourceReady
+                      }
+                    >
+                      Recover from session
+                    </button>
+                    {sessRecoverResult && (
+                      <p>
+                        Wrote {formatBytes(sessRecoverResult.bytesWritten)} to{" "}
+                        <span className="mono">{sessRecoverResult.outputName}</span> (
+                        {sessRecoverResult.filesystem}, {sessRecoverResult.confidence}
+                        {sessRecoverResult.confidence === "Live" ? "" : " — UNVERIFIED"})
+                      </p>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
     </section>
   );
 }

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { SafetyBanner } from "./components/SafetyBanner";
 import { Sidebar, type Screen } from "./components/Sidebar";
+import { describeSource } from "./components/SourcePicker";
 import { Dashboard } from "./screens/Dashboard";
 import { Drives } from "./screens/Drives";
 import { Results } from "./screens/Results";
@@ -8,12 +9,32 @@ import { Scan } from "./screens/Scan";
 import { Image } from "./screens/Image";
 import { Carve } from "./screens/Carve";
 import { Settings } from "./screens/Settings";
+import { inTauri } from "./hooks/useDevices";
 import type { ScanResultInfo, SourceKind, SourceSelection } from "./types";
 
 /** The last completed scan, handed from Scan to Results. */
 export interface ScanContext {
   selection: SourceSelection;
   result: ScanResultInfo;
+}
+
+function LockIcon() {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="4" y="10.5" width="16" height="10" rx="2" />
+      <path d="M8 10.5V7a4 4 0 0 1 8 0v3.5" />
+    </svg>
+  );
 }
 
 export function App() {
@@ -39,10 +60,32 @@ export function App() {
     setScreen("Results");
   }
 
+  const connected = inTauri();
+
   return (
     <div className="app">
       <Sidebar current={screen} onNavigate={setScreen} />
       <main className="content">
+        <header className="topbar">
+          <div className="topbar-source">
+            <span className="topbar-label">Source</span>
+            <span className="mono topbar-path" title={describeSource(sourceKind, deviceId, imagePath)}>
+              {describeSource(sourceKind, deviceId, imagePath)}
+            </span>
+            <span className="ro-badge">
+              <LockIcon /> READ-ONLY PROTECTED
+            </span>
+          </div>
+          <div className="topbar-actions">
+            <span className="engine-status">
+              <span className={connected ? "engine-dot on" : "engine-dot"} />
+              {connected ? "Engine connected" : "Browser preview — engine offline"}
+            </span>
+            <button type="button" onClick={() => setScreen("Drives")}>
+              Switch source
+            </button>
+          </div>
+        </header>
         <SafetyBanner />
         {screen === "Dashboard" && (
           <Dashboard onNavigate={setScreen} sourceProps={sourceProps} />

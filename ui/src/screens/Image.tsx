@@ -1,6 +1,11 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { SourcePicker, sourceReady, type SourceControls } from "../components/SourcePicker";
+import {
+  SourcePicker,
+  describeSource,
+  sourceReady,
+  type SourceControls,
+} from "../components/SourcePicker";
 import { errorText, useDevices } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { formatBytes, selectionFields, type ImageResultInfo } from "../types";
@@ -62,91 +67,164 @@ export function Image({ sourceProps }: ImageProps) {
   return (
     <section>
       <h1>Image</h1>
-      <p>
+      <p className="section-intro">
         Read-only raw image: the source is opened read-only; output is a new file (or an
-        existing image+map pair to resume). Unreadable sectors are zero-filled and recorded in
-        the map.
+        existing image+map pair to resume). Unreadable sectors are zero-filled and recorded
+        in the map.
       </p>
-      <SourcePicker idPrefix="image" {...sourceProps} devices={devices} />
-      <p>
-        <input
-          type="text"
-          value={outputPath}
-          onChange={(e) => setOutputPath(e.target.value)}
-          placeholder="Output image path (.img, new file, not on the source)"
-          size={52}
-        />
-      </p>
-      <p>
-        <input
-          type="text"
-          value={mapPath}
-          onChange={(e) => setMapPath(e.target.value)}
-          placeholder="Map path (blank = output + .map)"
-          size={52}
-        />
-      </p>
-      <button
-        type="button"
-        onClick={() => void runImage()}
-        disabled={running || !ready || !outputPath.trim()}
-      >
-        {running ? "Imaging…" : "Start imaging"}
-      </button>{" "}
-      {running && (
-        <button type="button" onClick={() => void cancel()}>
-          Cancel
-        </button>
-      )}
-      {running && progress && (
-        <div>
-          <p>
-            {progress.stage}: {formatBytes(progress.done)}
-            {progress.total > 0 ? ` / ${formatBytes(progress.total)}` : ""}
-            {pct !== null ? ` (${pct}%)` : ""}
-            {progress.badBytes > 0 ? ` — bad bytes: ${formatBytes(progress.badBytes)}` : ""}
+
+      <div className="split">
+        <div className="panel">
+          <p className="panel-title">Configuration</p>
+          <div className="source-summary">
+            <span className="mono" style={{ color: "var(--muted)" }}>
+              {describeSource(sourceProps.kind, sourceProps.deviceId, sourceProps.imagePath)}
+            </span>
+            <span className="badge">READ-ONLY PROTECTED</span>
+          </div>
+          <div className="mt">
+            <SourcePicker idPrefix="image" {...sourceProps} devices={devices} />
+          </div>
+          <span className="field-label">Output image (.img)</span>
+          <input
+            type="text"
+            className="mono"
+            value={outputPath}
+            onChange={(e) => setOutputPath(e.target.value)}
+            placeholder="New file, not on the source"
+            size={52}
+          />
+          <span className="field-label">Bad-sector map (.map, optional)</span>
+          <input
+            type="text"
+            className="mono"
+            value={mapPath}
+            onChange={(e) => setMapPath(e.target.value)}
+            placeholder="Blank = output + .map"
+            size={52}
+          />
+          <p className="row mt">
+            <button
+              type="button"
+              className="primary cta"
+              onClick={() => void runImage()}
+              disabled={running || !ready || !outputPath.trim()}
+            >
+              {running ? "Imaging…" : "Start imaging"}
+            </button>
+            {running && (
+              <button type="button" className="danger" onClick={() => void cancel()}>
+                Cancel
+              </button>
+            )}
           </p>
-          {pct !== null && (
-            <div className="progress-track" aria-hidden="true">
-              <div className="progress-fill" style={{ width: `${pct}%` }} />
+          <p className="warn-note">
+            To resume, point at the existing image+map pair — cancelling keeps the map so the
+            run can continue. An existing image without its map (or vice versa) is refused.
+          </p>
+        </div>
+
+        <div className="panel">
+          <p className="panel-title">Progress &amp; result</p>
+          {running && progress && (
+            <div aria-live="polite">
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: pct !== null ? `${pct}%` : "100%" }} />
+              </div>
+              <div className="progress-stats">
+                <span className="stat">
+                  <span className="stat-label">Stage</span>
+                  <span className="stat-value">{progress.stage}</span>
+                </span>
+                <span className="stat">
+                  <span className="stat-label">Copied</span>
+                  <span className="stat-value mono">
+                    {formatBytes(progress.done)}
+                    {progress.total > 0 ? ` / ${formatBytes(progress.total)}` : ""}
+                  </span>
+                </span>
+                {pct !== null && (
+                  <span className="stat">
+                    <span className="stat-label">Progress</span>
+                    <span className="stat-value mono">{pct}%</span>
+                  </span>
+                )}
+                {progress.badBytes > 0 && (
+                  <span className="stat">
+                    <span className="stat-label">Bad bytes</span>
+                    <span className="stat-value mono" style={{ color: "var(--amber)" }}>
+                      {formatBytes(progress.badBytes)}
+                    </span>
+                  </span>
+                )}
+              </div>
             </div>
           )}
-        </div>
-      )}
-      {error && <p className="error">Error: {error}</p>}
-      {result && (
-        <>
-          <p>
-            Verdict: {result.verdict} — total {formatBytes(result.totalBytes)}, good{" "}
-            {formatBytes(result.goodBytes)}, bad {formatBytes(result.badBytes)}
-            {result.resumedFrom > 0 ? `, resumed from ${formatBytes(result.resumedFrom)}` : ""}
-          </p>
-          <p>
-            Output: {result.outputName}, map: {result.mapName}
-          </p>
-          {result.badRanges.length > 0 && (
-            <table className="device-table">
-              <thead>
-                <tr>
-                  <th>Bad offset</th>
-                  <th>Length</th>
-                </tr>
-              </thead>
-              <tbody>
-                {result.badRanges.map((r) => (
-                  <tr key={r.offset}>
-                    <td>{r.offset}</td>
-                    <td>{formatBytes(r.length)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          {running && !progress && <p className="loading">Waiting for engine progress…</p>}
+          {error && <p className="error">Error: {error}</p>}
+          {!running && !error && !result && (
+            <p className="empty-state">
+              No imaging run yet. Configure the source and output, then start imaging — bad
+              sectors, verdict and resume state will appear here.
+            </p>
           )}
-          <p className="warn-note">
-            Bad sectors are zero-filled in the image — those bytes are NOT recovered data.
-          </p>
-        </>
-      )}
+          {result && (
+            <>
+              <p className="row">
+                <span className={result.verdict === "COMPLETE" ? "pill pill-verified" : "pill pill-deleted"}>
+                  {result.verdict}
+                </span>
+                {result.badBytes > 0 && (
+                  <span className="pill pill-deleted">BAD {formatBytes(result.badBytes)}</span>
+                )}
+                {result.resumedFrom > 0 && (
+                  <span className="pill">RESUMED FROM {formatBytes(result.resumedFrom)}</span>
+                )}
+              </p>
+              <div className="progress-stats">
+                <span className="stat">
+                  <span className="stat-label">Total</span>
+                  <span className="stat-value mono">{formatBytes(result.totalBytes)}</span>
+                </span>
+                <span className="stat">
+                  <span className="stat-label">Good</span>
+                  <span className="stat-value mono">{formatBytes(result.goodBytes)}</span>
+                </span>
+                <span className="stat">
+                  <span className="stat-label">Bad</span>
+                  <span className="stat-value mono">{formatBytes(result.badBytes)}</span>
+                </span>
+              </div>
+              <p className="mono" style={{ color: "var(--muted)" }}>
+                {result.outputName} · map {result.mapName}
+              </p>
+              {result.badRanges.length > 0 && (
+                <div className="table-wrap mt">
+                  <table className="device-table">
+                    <thead>
+                      <tr>
+                        <th>Bad offset</th>
+                        <th>Length</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {result.badRanges.map((r) => (
+                        <tr key={r.offset}>
+                          <td className="mono">{r.offset}</td>
+                          <td className="mono">{formatBytes(r.length)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              <p className="warn-note mt">
+                Bad sectors are zero-filled in the image — those bytes are NOT recovered data.
+              </p>
+            </>
+          )}
+        </div>
+      </div>
     </section>
   );
 }

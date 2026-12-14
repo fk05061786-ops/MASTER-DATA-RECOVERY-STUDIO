@@ -1,9 +1,14 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { SourcePicker, sourceReady, type SourceControls } from "../components/SourcePicker";
+import {
+  SourcePicker,
+  describeSource,
+  sourceReady,
+  type SourceControls,
+} from "../components/SourcePicker";
 import { errorText, useDevices } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
-import { selectionFields, type ScanResultInfo } from "../types";
+import { formatBytes, selectionFields, type ScanResultInfo } from "../types";
 
 interface ScanProps {
   sourceProps: SourceControls;
@@ -62,32 +67,72 @@ export function Scan({ sourceProps, onScanComplete }: ScanProps) {
   return (
     <section>
       <h1>Scan</h1>
-      <p>
+      <p className="section-intro">
         Read-only scan of a device or disk image: the source is opened read-only and nothing
-        is written. When the scan finishes you are taken to Results.
+        is written. FAT32, exFAT and NTFS volumes are detected automatically; when the scan
+        finishes you are taken to Results.
       </p>
-      <SourcePicker idPrefix="scan" {...sourceProps} devices={devices} />
-      <button type="button" onClick={() => void runScan()} disabled={running || !ready}>
-        {running ? "Scanning…" : "Start scan"}
-      </button>{" "}
-      {running && (
-        <button type="button" onClick={() => void cancel()}>
-          Cancel
-        </button>
-      )}
-      {running && progress && (
-        <div>
-          <p>
-            {progress.stage}: {progress.done}
-            {progress.total > 0 ? ` / ${progress.total}` : ""}
-            {pct !== null ? ` (${pct}%)` : ""}
-            {progress.badBytes > 0 ? ` — bad bytes: ${progress.badBytes}` : ""}
-          </p>
-          {pct !== null && (
-            <div className="progress-track" aria-hidden="true">
-              <div className="progress-fill" style={{ width: `${pct}%` }} />
-            </div>
+
+      <div className="panel">
+        <p className="panel-title">Selected source</p>
+        <div className="source-summary">
+          <span className="mono">{describeSource(sourceProps.kind, sourceProps.deviceId, sourceProps.imagePath)}</span>
+          <span className="badge">READ-ONLY PROTECTED</span>
+          {!ready && <span className="warn-note">Pick a device or enter an image path to enable scanning.</span>}
+        </div>
+        <div className="mt">
+          <SourcePicker idPrefix="scan" {...sourceProps} devices={devices} />
+        </div>
+        <div className="row">
+          <button type="button" className="primary cta" onClick={() => void runScan()} disabled={running || !ready}>
+            {running ? "Scanning…" : "Start scan"}
+          </button>
+          {running && (
+            <button type="button" className="danger" onClick={() => void cancel()}>
+              Cancel scan
+            </button>
           )}
+        </div>
+      </div>
+
+      {running && (
+        <div className="panel" aria-live="polite">
+          <p className="panel-title">Scan in progress</p>
+          {progress ? (
+            <>
+              <div className="progress-track" aria-hidden="true">
+                <div className="progress-fill" style={{ width: pct !== null ? `${pct}%` : "100%" }} />
+              </div>
+              <div className="progress-stats">
+                <span className="stat">
+                  <span className="stat-label">Stage</span>
+                  <span className="stat-value">{progress.stage}</span>
+                </span>
+                <span className="stat">
+                  <span className="stat-label">Processed</span>
+                  <span className="stat-value mono">
+                    {formatBytes(progress.done)}
+                    {progress.total > 0 ? ` / ${formatBytes(progress.total)}` : ""}
+                  </span>
+                </span>
+                {pct !== null && (
+                  <span className="stat">
+                    <span className="stat-label">Progress</span>
+                    <span className="stat-value mono">{pct}%</span>
+                  </span>
+                )}
+                {progress.badBytes > 0 && (
+                  <span className="stat">
+                    <span className="stat-label">Bad bytes</span>
+                    <span className="stat-value mono">{formatBytes(progress.badBytes)}</span>
+                  </span>
+                )}
+              </div>
+            </>
+          ) : (
+            <p className="loading">Waiting for engine progress…</p>
+          )}
+          <p className="warn-note mt">On completion you will be taken to Results automatically.</p>
         </div>
       )}
       {error && <p className="error">Error: {error}</p>}

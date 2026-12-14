@@ -10,13 +10,11 @@ interface DashboardProps {
   sourceProps: SourceControls;
 }
 
-const QUICK_ACTIONS: { screen: Screen; title: string; blurb: string }[] = [
-  { screen: "Drives", title: "Browse drives", blurb: "List disks/partitions or pick a disk image file." },
-  { screen: "Scan", title: "Scan & recover", blurb: "Scan a drive or image read-only, then recover files." },
-  { screen: "Image", title: "Create disk image", blurb: "Bit-for-bit image with a bad-sector map (resumable)." },
-  { screen: "Carve", title: "Carve deleted files", blurb: "Signature scan for PNG/JPEG/PDF — results are unverified." },
-  { screen: "Results", title: "Results & sessions", blurb: "Recover from the last scan or a saved session." },
-  { screen: "Settings", title: "Settings", blurb: "Engine info, safety status and default preferences." },
+const WORKFLOW: { screen: Screen; step: string; title: string; blurb: string }[] = [
+  { screen: "Drives", step: "STEP 1", title: "Select source", blurb: "Pick a drive/partition or a read-only disk image file." },
+  { screen: "Scan", step: "STEP 2", title: "Scan", blurb: "Read-only scan for FAT32, exFAT and NTFS files — live and deleted." },
+  { screen: "Results", step: "STEP 3", title: "Review & recover", blurb: "Filter results and recover files to a separate destination." },
+  { screen: "Image", step: "STEP 4", title: "Image media", blurb: "Bit-for-bit image with a bad-sector map (resumable), or carve next." },
 ];
 
 export function Dashboard({ onNavigate, sourceProps }: DashboardProps) {
@@ -24,11 +22,11 @@ export function Dashboard({ onNavigate, sourceProps }: DashboardProps) {
   const [sessionPath, setSessionPath] = useState("");
   const [info, setInfo] = useState<SessionInfoResult | null>(null);
   const [verified, setVerified] = useState<LoadSessionResult | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<"info" | "verified" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   async function loadInfo() {
-    setBusy(true);
+    setBusyAction("info");
     setError(null);
     setInfo(null);
     setVerified(null);
@@ -40,12 +38,12 @@ export function Dashboard({ onNavigate, sourceProps }: DashboardProps) {
     } catch (e) {
       setError(errorText(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
   async function loadVerified() {
-    setBusy(true);
+    setBusyAction("verified");
     setError(null);
     setVerified(null);
     try {
@@ -56,95 +54,127 @@ export function Dashboard({ onNavigate, sourceProps }: DashboardProps) {
     } catch (e) {
       setError(errorText(e));
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   }
 
+  const busy = busyAction !== null;
+
   return (
     <section>
-      <h1>Dashboard</h1>
-      <p>
-        Read-only recovery studio: scan drives and disk images, recover files to a separate
-        destination, image media with a bad-sector map, and carve deleted files by signature.
-      </p>
+      <div className="hero">
+        <h1>Recover files. Never touch the source.</h1>
+        <p>
+          Read-only recovery studio: scan drives and disk images, recover files to a separate
+          destination, image media with a bad-sector map, and carve deleted files by signature.
+          Every destructive action is refused by the engine before it can happen.
+        </p>
+        <div className="hero-actions">
+          <button type="button" className="primary cta" onClick={() => onNavigate("Scan")}>
+            Start a scan
+          </button>
+          <button type="button" onClick={() => onNavigate("Drives")}>
+            Browse drives &amp; images
+          </button>
+          <button type="button" onClick={() => onNavigate("Carve")}>
+            Carve deleted files
+          </button>
+        </div>
+      </div>
 
-      <div className="quick-actions">
-        {QUICK_ACTIONS.map((a) => (
+      <div className="workflow-grid">
+        {WORKFLOW.map((s) => (
           <button
-            key={a.screen}
+            key={s.step}
             type="button"
-            className="card"
-            onClick={() => onNavigate(a.screen)}
+            className="step-card"
+            onClick={() => onNavigate(s.screen)}
           >
-            <strong>{a.title}</strong>
-            <span>{a.blurb}</span>
+            <span className="step-num">{s.step}</span>
+            <strong>{s.title}</strong>
+            <span className="desc">{s.blurb}</span>
           </button>
         ))}
       </div>
 
-      <h2>Safety rules (enforced by the backend)</h2>
-      <ul>
-        <li>Sources are always opened read-only — nothing is written to a drive or image.</li>
-        <li>
-          Every output (recovered file, image, map, report, session) must be a new file that
-          does not exist yet and must not collide with the source.
-        </li>
-        <li>
-          Sessions are verified against the selected source (size + first-1MiB hash) before
-          they are trusted; a mismatch is refused.
-        </li>
-        <li>Encrypted NTFS data is refused. Deleted and carved results are unverified guesses.</li>
-        <li>Recovery is never guaranteed (TRIM, overwrite, encryption, damage).</li>
-      </ul>
+      <div className="panel">
+        <p className="panel-title">Safety guarantees — enforced by the backend</p>
+        <ul className="safety-list">
+          <li><strong>Read-only sources:</strong> drives and images are opened read-only; nothing is ever written to them.</li>
+          <li>
+            <strong>New-file destinations:</strong> every output (recovered file, image, map,
+            report, session) must not exist yet and must not collide with the source.
+          </li>
+          <li>
+            <strong>Verified sessions:</strong> a session is trusted only after{" "}
+            <code>verify_source</code> matches the selected source (size + first-1MiB hash);
+            a mismatch is refused.
+          </li>
+          <li>
+            <strong>Encrypted NTFS refused;</strong> compressed (LZNT1) data is decompressed
+            within strict bounds. Deleted and carved results are unverified guesses.
+          </li>
+          <li><strong>Recovery is never guaranteed</strong> (TRIM, overwrite, encryption, damage).</li>
+        </ul>
+      </div>
 
-      <h2>Session summary</h2>
-      {!isTauri ? (
-        <p className="empty-state">
-          Not connected to the engine (run in the desktop app to load a session).
-        </p>
-      ) : (
-        <>
-          <p>
-            <input
-              type="text"
-              value={sessionPath}
-              onChange={(e) => setSessionPath(e.target.value)}
-              placeholder="Path to a scan session file"
-              size={52}
-            />
+      <div className="panel">
+        <p className="panel-title">Session quick load</p>
+        {!isTauri ? (
+          <p className="empty-state">
+            Not connected to the engine (run in the desktop app to load a session).
           </p>
-          <button type="button" onClick={() => void loadInfo()} disabled={busy || !sessionPath.trim()}>
-            {busy && !verified ? "Loading…" : "Show session info"}
-          </button>{" "}
-          <SourcePicker idPrefix="dash" {...sourceProps} devices={devices} />
-          <button
-            type="button"
-            onClick={() => void loadVerified()}
-            disabled={
-              busy ||
-              !sessionPath.trim() ||
-              !sourceReady(sourceProps.kind, sourceProps.deviceId, sourceProps.imagePath)
-            }
-          >
-            Load &amp; verify against source
-          </button>
-          {error && <p className="error">Error: {error}</p>}
-          {info && (
+        ) : (
+          <>
             <p>
-              Info (source NOT verified): {info.filesystem}, source size{" "}
-              {formatBytes(info.sourceSize)}, {info.entryCount} entries (live {info.live},
-              best-effort {info.bestEffort}, carved {info.carved}, deleted {info.deleted}).
+              <input
+                type="text"
+                className="mono"
+                value={sessionPath}
+                onChange={(e) => setSessionPath(e.target.value)}
+                placeholder="Path to a scan session file"
+                size={52}
+              />
             </p>
-          )}
-          {verified && (
-            <p>
-              Source verified — {verified.entryCount} entries ({verified.filesystem}, live{" "}
-              {verified.live}, best-effort {verified.bestEffort}, carved {verified.carved},
-              deleted {verified.deleted}). Open Results to recover from this session.
-            </p>
-          )}
-        </>
-      )}
+            <div className="row">
+              <button type="button" onClick={() => void loadInfo()} disabled={busy || !sessionPath.trim()}>
+                {busyAction === "info" ? "Loading…" : "Show session info"}
+              </button>
+            </div>
+            <p className="mt">Verify against the source it will be used with:</p>
+            <SourcePicker idPrefix="dash" {...sourceProps} devices={devices} />
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void loadVerified()}
+              disabled={
+                busy ||
+                !sessionPath.trim() ||
+                !sourceReady(sourceProps.kind, sourceProps.deviceId, sourceProps.imagePath)
+              }
+            >
+              {busyAction === "verified" ? "Verifying…" : "Load & verify against source"}
+            </button>
+            {error && <p className="error">Error: {error}</p>}
+            {info && (
+              <p>
+                <span className="pill">INFO — SOURCE NOT VERIFIED</span>{" "}
+                {info.filesystem}, source size {formatBytes(info.sourceSize)}, {info.entryCount} entries
+                (live {info.live}, best-effort {info.bestEffort}, carved {info.carved},
+                deleted {info.deleted}).
+              </p>
+            )}
+            {verified && (
+              <p>
+                {verified.verified && <span className="pill pill-verified">verify_source PASS</span>}{" "}
+                {verified.entryCount} entries ({verified.filesystem}, live {verified.live},
+                best-effort {verified.bestEffort}, carved {verified.carved},
+                deleted {verified.deleted}). Open Results to recover from this session.
+              </p>
+            )}
+          </>
+        )}
+      </div>
     </section>
   );
 }

@@ -1,8 +1,8 @@
 export function SafetyBanner() {
   return (
     <div className="safety-banner" role="note">
-      Source drives are opened read-only. Recovery is never guaranteed (SSD TRIM,
-      overwrite, encryption, damage).
+      <strong>Read-only protection on.</strong> Source drives are opened read-only and never
+      written. Recovery is never guaranteed (SSD TRIM, overwrite, encryption, damage).
     </div>
   );
 }

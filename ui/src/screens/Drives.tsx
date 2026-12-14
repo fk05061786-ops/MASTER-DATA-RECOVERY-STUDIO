@@ -19,11 +19,13 @@ export function Drives({ sourceProps }: DrivesProps) {
     sourceProps.onKindChange("image");
   }
 
+  const maxSize = devices.reduce((m, d) => Math.max(m, d.sizeBytes ?? 0), 0);
+
   return (
     <section>
       <h1>Drives</h1>
-      <p>
-        Detected drives and partitions. Click a row to use it as the source on the other
+      <p className="section-intro">
+        Detected drives and partitions. Click a card to use it as the source on the other
         screens. Discovery is read-only — no device is opened here.
       </p>
       {!isTauri ? (
@@ -32,12 +34,12 @@ export function Drives({ sourceProps }: DrivesProps) {
         </p>
       ) : (
         <>
-          <p>
+          <div className="row">
             <button type="button" onClick={() => void refresh()} disabled={loading}>
               {loading ? "Refreshing…" : "Refresh"}
             </button>
-          </p>
-          {loading && <p className="loading">Loading devices…</p>}
+            {loading && <span className="loading">Loading devices…</span>}
+          </div>
           {error && <p className="error">Error: {error}</p>}
           {!loading && !error && devices.length === 0 && (
             <p className="empty-state">
@@ -46,44 +48,41 @@ export function Drives({ sourceProps }: DrivesProps) {
             </p>
           )}
           {devices.length > 0 && (
-            <table className="device-table">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Id</th>
-                  <th>Type</th>
-                  <th>Parent</th>
-                  <th>Size</th>
-                  <th>Removable</th>
-                  <th>Access</th>
-                </tr>
-              </thead>
-              <tbody>
-                {devices.map((d) => (
-                  <tr
+            <div className="drive-grid">
+              {devices.map((d) => {
+                const selected = sourceProps.kind === "device" && sourceProps.deviceId === d.id;
+                const pct =
+                  d.sizeBytes !== null && maxSize > 0
+                    ? Math.max(2, Math.round((d.sizeBytes / maxSize) * 100))
+                    : 2;
+                return (
+                  <button
                     key={d.id}
+                    type="button"
+                    className={selected ? "drive-card selected" : "drive-card"}
                     onClick={() => selectDevice(d.id)}
-                    style={
-                      sourceProps.kind === "device" && sourceProps.deviceId === d.id
-                        ? { outline: "2px solid #2563eb" }
-                        : undefined
-                    }
+                    aria-pressed={selected}
                   >
-                    <td>{d.name}</td>
-                    <td>{d.id}</td>
-                    <td>{d.kind}</td>
-                    <td>{d.parentId ?? "—"}</td>
-                    <td>{d.sizeBytes !== null ? formatBytes(d.sizeBytes) : "unknown"}</td>
-                    <td>{d.removable === null ? "—" : d.removable ? "Yes" : "No"}</td>
-                    <td>
-                      <span className="badge" title="All sources are opened read-only by the backend">
-                        Read-only
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    <span className="drive-name">{d.name}</span>
+                    <span className="drive-badges">
+                      <span className="pill">{d.kind}</span>
+                      {d.removable ? <span className="pill">Removable</span> : null}
+                      {d.removable === false ? <span className="pill">Fixed</span> : null}
+                      {selected && <span className="pill pill-verified">Selected source</span>}
+                    </span>
+                    <span className="drive-size mono">
+                      {d.sizeBytes !== null ? formatBytes(d.sizeBytes) : "unknown size"}
+                    </span>
+                    <span className="capacity-track" aria-hidden="true">
+                      <span className="capacity-fill" style={{ width: `${pct}%`, display: "block" }} />
+                    </span>
+                    <span className="drive-meta mono">id: {d.id}</span>
+                    {d.parentId && <span className="drive-meta mono">parent: {d.parentId}</span>}
+                    <span className="badge">READ-ONLY PROTECTED</span>
+                  </button>
+                );
+              })}
+            </div>
           )}
           <p className="warn-note">
             Filesystem type is not reported by discovery; it is detected when you scan.
@@ -91,29 +90,40 @@ export function Drives({ sourceProps }: DrivesProps) {
         </>
       )}
 
-      <h2>Disk image file</h2>
-      <p>
-        Or work from an image file instead of a physical drive — safest for testing. The file
-        is opened read-only.
-      </p>
-      <p>
+      <div className="panel">
+        <p className="panel-title">Disk image file — safest for testing</p>
+        <p>
+          Work from an image file instead of a physical drive. The file is opened read-only;
+          outputs must still be new files that do not collide with it.
+        </p>
         <input
           type="text"
+          className="mono"
           value={sourceProps.imagePath}
           onChange={(e) => selectImage(e.target.value)}
           placeholder="Path to disk image (.img / .dd / .raw)"
-          size={52}
+          size={64}
         />
-      </p>
-      <p>
-        {sourceProps.kind === "image"
-          ? sourceProps.imagePath.trim()
-            ? `Selected image: ${sourceProps.imagePath.trim()}`
-            : "No image selected yet."
-          : sourceProps.deviceId
-            ? `Selected device: ${sourceProps.deviceId}`
-            : "No source selected yet."}
-      </p>
+        <p className="mt">
+          {sourceProps.kind === "image" ? (
+            sourceProps.imagePath.trim() ? (
+              <>
+                Selected image: <span className="mono">{sourceProps.imagePath.trim()}</span>{" "}
+                <span className="badge">READ-ONLY PROTECTED</span>
+              </>
+            ) : (
+              "No image selected yet."
+            )
+          ) : sourceProps.deviceId ? (
+            <>
+              Selected device: <span className="mono">{sourceProps.deviceId}</span>{" "}
+              <span className="badge">READ-ONLY PROTECTED</span>
+            </>
+          ) : (
+            "No source selected yet."
+          )}
+        </p>
+      </div>
     </section>
   );
 }
