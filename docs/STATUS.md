@@ -123,9 +123,21 @@
 - Real physical-device open via `scan --device` / `recover --device`
   (proot EACCES on `/sys` and `/proc`; `/dev` nodes not available in this environment)
 
+## M7: Windows runtime validation (synthetic images)
+- Executed 2026-12-14 on a physical Windows 10 host (build 26300, non-admin)
+  with the downloaded CI run #23 (`0402f61`) and run #22 (`23814c5`) binaries:
+  50 PASS / 1 FAIL per CLI binary — read-only source integrity (SHA-256
+  unchanged), collision/create_new refusals, scan/recover(+report),
+  create_image+resume, carve/extract, session save/load + `verify_source`
+  mismatch refusal, NTFS u64 `first_cluster`, bounded LZNT1, encrypted-NTFS
+  recovery refusal. Sole FAIL: non-elevated `list_devices` enumerated zero
+  devices. Full per-check table + SHA-256s: `docs/M7-VALIDATION.md`.
+  Physical-device flows, in-GUI flows, installer, and real generated
+  LZNT1/EFS media remain unverified.
+
 ## NOT verified / not done
-- Anything on Windows hardware or physical devices (no Windows build executed locally,
-  no physical device access); cross-target check attempted separately if toolchain allows
+- Physical devices and in-GUI hardware flows (synthetic-image Windows
+  runtime validation is done — see M7 above; no physical media was opened)
 - NTFS: compressed/encrypted $DATA is not decoded (skipped
   at parse; recovery reports unsupported); `ScanResult.first_cluster` is u32
   (LCNs ≥ 2^32 show truncated in scan output — NTFS recovery uses the MFT
@@ -144,7 +156,8 @@
 
 ## CI (GitHub Actions)
 - linux + windows-latest jobs pass (commit d59e99c): fmt, clippy, tests, MSVC build
-- Windows physical-device access and real-hardware testing: NOT done
+- Windows physical-device access testing: NOT done (synthetic-image runtime
+  validation on a real Windows host: done, see M7 above)
 
 ## M8: Legal / Licensing
 - `caniuse-lite` (transitive via Vite/React toolchain) is **CC-BY-4.0** — attribution required in `NOTICE` file (not yet added).
