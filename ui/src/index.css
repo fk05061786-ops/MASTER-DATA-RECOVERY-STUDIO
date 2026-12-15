@@ -992,3 +992,75 @@ code {
 .mt {
   margin-top: 12px;
 }
+
+/* ---------- light theme ---------- */
+
+:root[data-theme="light"] {
+  --bg: #f4f7fb;
+  --panel: #ffffff;
+  --elev: #e8eef7;
+  --border: #c4d0e3;
+  --border-soft: #d7e0ef;
+  --text: #16233a;
+  --muted: #52657f;
+  --faint: #8194ad;
+  color-scheme: light;
+}
+
+[data-theme="light"] input[type="text"],
+[data-theme="light"] select {
+  background: #ffffff;
+}
+
+[data-theme="light"] .hero {
+  background: linear-gradient(135deg, #dbe7fa, var(--panel) 60%);
+}
+
+/* ---------- preview modal ---------- */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 32px 16px;
+  overflow-y: auto;
+}
+
+.modal-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  max-width: 760px;
+  width: 100%;
+  padding: 18px 20px;
+  color: var(--text);
+}
+
+.modal-card img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.preview-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 60vh;
+  overflow: auto;
+  background: var(--elev);
+  padding: 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}

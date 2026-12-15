@@ -3,7 +3,7 @@
 //! Step M5.3: only `list_devices` exists. It calls the read-only
 //! `mdrs_ports::discovery::discover()` and never opens a device.
 
-use mdrs_engine::control::{CancelToken, Control, Progress, ProgressSink};
+use mdrs_engine::control::{CancelToken, Control, NoopSink, Progress, ProgressSink};
 use mdrs_engine::fs_detect::{detect_filesystem, FilesystemKind};
 use mdrs_engine::scan_types::{Confidence, ScanResult as EngineScanResult};
 use mdrs_ports::discovery::{self, DeviceSelection, Discovery};
@@ -223,6 +223,36 @@ pub struct RecoverFromSessionResult {
     pub confidence: String,
     pub bytes_written: u64,
     pub output_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewRequest {
+    pub image_path: Option<String>,
+    pub device_id: Option<String>,
+    pub entry_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewBytesRequest {
+    pub image_path: Option<String>,
+    pub device_id: Option<String>,
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewResultInfo {
+    pub kind: String,
+    pub mime: String,
+    pub data_base64: String,
+    pub text: Option<String>,
+    pub size_bytes: u64,
+    pub truncated: bool,
+    pub confidence: String,
+    pub filesystem: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -587,6 +617,21 @@ fn ensure_no_conflict(
     Ok(())
 }
 
+/// Refuse before creating any output when the destination directory
+/// provably has less free space than the operation needs. An unqueryable
+/// free-space value (`None`) never blocks the operation.
+fn ensure_free_space(dir: &Path, needed: u64, what: &str) -> Result<(), String> {
+    if needed == 0 {
+        return Ok(());
+    }
+    match mdrs_ports::space::available_space_bytes(dir) {
+        Some(free) if free < needed => Err(format!(
+            "not enough free space in destination for {what}: need {needed} bytes, only {free} available"
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn selection_sources(sel: &DeviceSelection, id: &str) -> Vec<PathBuf> {
     match sel {
         DeviceSelection::WholeDisk { disk_id } => vec![discovery::disk_device_path(disk_id)],
@@ -771,6 +816,7 @@ fn recover_blocking(
         .iter()
         .find(|r| r.path == entry_path)
         .ok_or_else(|| "path not found in scan (use the exact path from scan)".to_string())?;
+    ensure_free_space(&out_dir, entry.size, "recovery")?;
     let out_file_path = out_dir.join(&out_name);
     let mut out_file = std::fs::OpenOptions::new()
         .write(true)
@@ -978,6 +1024,16 @@ fn create_image_blocking(
     } else {
         mdrs_engine::imaging::ImageMap::new()
     };
+    // Space precheck before imaging starts. A fresh image rejected here
+    // must not be left behind as a map-less orphan; a resume pair is kept.
+    let needed = dev.size().saturating_sub(map.processed());
+    if let Err(e) = ensure_free_space(&out_dir, needed, "image output") {
+        if !out_exists {
+            drop(file);
+            let _ = std::fs::remove_file(&out_full);
+        }
+        return Err(e);
+    }
     let opts = mdrs_engine::imaging::ImageOpts {
         map_path: Some(map_full.clone()),
         ..Default::default()
@@ -1115,6 +1171,7 @@ fn extract_carve_blocking(
             )
         })?
         .clone();
+    ensure_free_space(&out_dir, hit.size, "carved extract")?;
     let mut out_file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1333,6 +1390,7 @@ fn recover_from_session_blocking(
         .iter()
         .find(|e| e.path == entry_path)
         .ok_or_else(|| "path not found in session".to_string())?;
+    ensure_free_space(&out_dir, entry.size, "recovery")?;
     let out_file_path = out_dir.join(&out_name);
     let mut out_file = std::fs::OpenOptions::new()
         .write(true)
@@ -1467,6 +1525,181 @@ fn recover_from_session_blocking(
     })
 }
 
+// --- Bounded read-only preview (no temp files; encrypted entries refused) ---
+
+const PREVIEW_CAP: usize = 256 * 1024;
+
+/// Write sink that keeps only the first `cap` bytes but reports consuming all
+/// input, so `recover_entry` byte accounting still matches the entry size.
+struct BoundedWriter {
+    buf: Vec<u8>,
+    cap: usize,
+}
+
+impl std::io::Write for BoundedWriter {
+    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+        let room = self.cap.saturating_sub(self.buf.len());
+        let take = room.min(input.len());
+        self.buf.extend_from_slice(&input[..take]);
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Classify preview bytes by magic first, then UTF-8 text heuristics.
+/// Returns (kind, mime, is_text).
+fn classify_preview(bytes: &[u8]) -> (&'static str, &'static str, bool) {
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        ("image", "image/png", false)
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ("image", "image/jpeg", false)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        ("image", "image/gif", false)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ("image", "image/webp", false)
+    } else if !bytes.is_empty()
+        && !bytes.contains(&0)
+        && match std::str::from_utf8(bytes) {
+            Ok(_) => true,
+            // Incomplete trailing sequence: file was cut at the preview cap.
+            Err(e) => e.error_len().is_none(),
+        }
+    {
+        ("text", "text/plain", true)
+    } else {
+        ("binary", "application/octet-stream", false)
+    }
+}
+
+fn make_preview_result(
+    bytes: &[u8],
+    full_size: u64,
+    confidence: String,
+    filesystem: String,
+) -> PreviewResultInfo {
+    let (kind, mime, is_text) = classify_preview(bytes);
+    PreviewResultInfo {
+        kind: kind.to_string(),
+        mime: mime.to_string(),
+        data_base64: if kind == "image" {
+            base64_encode(bytes)
+        } else {
+            String::new()
+        },
+        text: if is_text {
+            Some(
+                String::from_utf8_lossy(bytes)
+                    .trim_end_matches('\u{fffd}')
+                    .to_string(),
+            )
+        } else {
+            None
+        },
+        size_bytes: full_size,
+        truncated: (bytes.len() as u64) < full_size,
+        confidence,
+        filesystem,
+    }
+}
+
+fn preview_entry_blocking(request: PreviewRequest) -> Result<PreviewResultInfo, String> {
+    let entry_path = sanitize(&request.entry_path, 1024);
+    if entry_path.is_empty() {
+        return Err("preview_entry needs an entry path from scan".into());
+    }
+    // Encrypted NTFS entries are excluded from scan results by the engine and
+    // the recover path refuses them, so they can never be previewed here.
+    let (dev, _sources, _kind) = open_source(request.image_path, request.device_id, "preview_entry")?;
+    let target = open_target(dev.as_ref())?;
+    let list = scan_for_target(dev.as_ref(), &target)?;
+    let entry = list
+        .iter()
+        .find(|r| r.path == entry_path)
+        .ok_or_else(|| {
+            "path not found in scan (use the exact path from scan; encrypted entries are refused)"
+                .to_string()
+        })?;
+    let token = CancelToken::new();
+    let mut sink = NoopSink;
+    let mut control = Control::new(&token, &mut sink);
+    let mut writer = BoundedWriter {
+        buf: Vec::new(),
+        cap: PREVIEW_CAP,
+    };
+    let n = recover_entry(dev.as_ref(), &target, entry, &mut writer, &mut control)?;
+    if n != entry.size {
+        return Err(sanitize(
+            &format!("size mismatch: wrote {n}, expected {}", entry.size),
+            512,
+        ));
+    }
+    Ok(make_preview_result(
+        &writer.buf,
+        entry.size,
+        confidence_label(entry.confidence).to_string(),
+        target.filesystem_label().to_string(),
+    ))
+}
+
+fn preview_bytes_blocking(request: PreviewBytesRequest) -> Result<PreviewResultInfo, String> {
+    if request.size == 0 {
+        return Err("preview size is 0".into());
+    }
+    let (dev, _sources, _kind) =
+        open_source(request.image_path, request.device_id, "preview_bytes")?;
+    let want = request.size.min(PREVIEW_CAP as u64) as usize;
+    let mut buf = vec![0u8; want];
+    dev.read_at(request.offset, &mut buf)
+        .map_err(|e| format!("preview read failed: {e}"))?;
+    Ok(make_preview_result(
+        &buf,
+        request.size,
+        "Carved".to_string(),
+        "carve".to_string(),
+    ))
+}
+
+#[tauri::command]
+async fn preview_entry(request: PreviewRequest) -> Result<PreviewResultInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || preview_entry_blocking(request))
+        .await
+        .map_err(|e| format!("preview task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn preview_bytes(request: PreviewBytesRequest) -> Result<PreviewResultInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || preview_bytes_blocking(request))
+        .await
+        .map_err(|e| format!("preview task failed: {e}"))?
+}
+
 #[tauri::command]
 async fn save_session(
     app: AppHandle,
@@ -1530,7 +1763,9 @@ pub fn run() {
             session_info,
             save_session,
             load_session,
-            recover_from_session
+            recover_from_session,
+            preview_entry,
+            preview_bytes
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1540,6 +1775,15 @@ pub fn run() {
 mod tests {
     use super::*;
     use mdrs_ports::discovery::{Partition, PhysicalDisk};
+
+    #[test]
+    fn base64_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+    }
 
     #[test]
     fn maps_disks_and_partitions_with_sanitized_names() {

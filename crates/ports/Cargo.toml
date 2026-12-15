@@ -12,3 +12,6 @@ windows = { version = "0.101", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -130,6 +130,18 @@ export function selectionFields(sel: SourceSelection): {
     : { deviceId: null, imagePath: sel.imagePath.trim() || null };
 }
 
+/** Bounded read-only preview payload (first 256 KiB; no temp files). */
+export interface PreviewResultInfo {
+  kind: string;
+  mime: string;
+  dataBase64: string;
+  text: string | null;
+  sizeBytes: number;
+  truncated: boolean;
+  confidence: string;
+  filesystem: string;
+}
+
 export function formatBytes(n: number): string {
   if (n === 0) return "0 B";
   const units = ["B", "KiB", "MiB", "GiB", "TiB"] as const;

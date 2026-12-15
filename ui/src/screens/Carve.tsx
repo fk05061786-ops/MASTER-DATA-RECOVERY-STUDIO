@@ -6,6 +6,7 @@ import {
   sourceReady,
   type SourceControls,
 } from "../components/SourcePicker";
+import { PreviewModal } from "../components/PreviewModal";
 import { errorText, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { carveExtension, joinPath } from "../lib/paths";
@@ -15,6 +16,7 @@ import {
   selectionFields,
   type CarveHitInfo,
   type CarveResultInfo,
+  type PreviewResultInfo,
   type ExtractCarveResultInfo,
 } from "../types";
 
@@ -49,6 +51,10 @@ export function Carve({ sourceProps, devicesState }: CarveProps) {
   const [extracting, setExtracting] = useState(false);
   const [extractError, setExtractError] = useState<string | null>(null);
   const [extractResult, setExtractResult] = useState<ExtractCarveResultInfo | null>(null);
+  const [previewTitle, setPreviewTitle] = useState<string | null>(null);
+  const [previewResult, setPreviewResult] = useState<PreviewResultInfo | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   const ready = sourceReady(sourceProps.kind, sourceProps.deviceId, sourceProps.imagePath);
 
@@ -110,6 +116,28 @@ export function Carve({ sourceProps, devicesState }: CarveProps) {
     } finally {
       end(operationId);
       setExtracting(false);
+    }
+  }
+
+  async function runPreviewHit() {
+    if (!selectedHit) return;
+    setPreviewTitle(`${selectedHit.kind} @ ${selectedHit.offset}`);
+    setPreviewResult(null);
+    setPreviewError(null);
+    setPreviewLoading(true);
+    try {
+      const res = await invoke<PreviewResultInfo>("preview_bytes", {
+        request: {
+          ...selectionFields(sourceProps),
+          offset: selectedHit.offset,
+          size: selectedHit.size,
+        },
+      });
+      setPreviewResult(res);
+    } catch (e) {
+      setPreviewError(errorText(e));
+    } finally {
+      setPreviewLoading(false);
     }
   }
 
@@ -237,6 +265,20 @@ export function Carve({ sourceProps, devicesState }: CarveProps) {
             placeholder="Destination folder"
             size={52}
           />
+          {loadPrefs().defaultDestFolder &&
+            destFolder !== loadPrefs().defaultDestFolder && (
+              <div className="row mt">
+                <button
+                  type="button"
+                  onClick={() => changeDestFolder(loadPrefs().defaultDestFolder)}
+                >
+                  Use default destination folder
+                </button>
+              </div>
+            )}
+          <p className="mt" style={{ color: "var(--muted)", marginBottom: 0 }}>
+            Folder must exist; output is a new file; the backend checks free space first.
+          </p>
           <span className="field-label">Output file</span>
           <input
             type="text"
@@ -254,6 +296,13 @@ export function Carve({ sourceProps, devicesState }: CarveProps) {
               disabled={extracting || running || !selectedHit || !extractOutput.trim()}
             >
               {extracting ? "Extracting…" : "Extract hit"}
+            </button>
+            <button
+              type="button"
+              disabled={running || extracting || !selectedHit}
+              onClick={() => void runPreviewHit()}
+            >
+              Preview hit
             </button>
           </p>
           {extractError && <p className="error">Error: {extractError}</p>}
@@ -322,6 +371,16 @@ export function Carve({ sourceProps, devicesState }: CarveProps) {
           )}
         </div>
       </div>
+      {previewTitle && (
+        <PreviewModal
+          title={previewTitle}
+          unverified={true}
+          loading={previewLoading}
+          error={previewError}
+          result={previewResult}
+          onClose={() => setPreviewTitle(null)}
+        />
+      )}
     </section>
   );
 }

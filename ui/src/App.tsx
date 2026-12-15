@@ -9,7 +9,9 @@ import { Scan } from "./screens/Scan";
 import { Image } from "./screens/Image";
 import { Carve } from "./screens/Carve";
 import { Settings } from "./screens/Settings";
+import { Help } from "./screens/Help";
 import { inTauri, useDevices } from "./hooks/useDevices";
+import { loadPrefs, savePrefs, type Theme } from "./lib/prefs";
 import type { ScanResultInfo, SourceKind, SourceSelection } from "./types";
 
 /** The last completed scan, handed from Scan to Results. */
@@ -55,6 +57,16 @@ export function App() {
     if (screen === "Drives" || screen === "Scan") void refreshDevices();
   }, [screen, refreshDevices]);
 
+  const [theme, setTheme] = useState<Theme>(() => loadPrefs().theme);
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  function changeTheme(next: Theme) {
+    setTheme(next);
+    savePrefs({ ...loadPrefs(), theme: next });
+  }
+
   const sourceProps = {
     kind: sourceKind,
     onKindChange: setSourceKind,
@@ -93,6 +105,9 @@ export function App() {
             <button type="button" onClick={() => setScreen("Drives")}>
               Switch source
             </button>
+            <button type="button" onClick={() => changeTheme(theme === "dark" ? "light" : "dark")}>
+              {theme === "dark" ? "Light theme" : "Dark theme"}
+            </button>
           </div>
         </header>
         <SafetyBanner />
@@ -117,7 +132,8 @@ export function App() {
             onNavigate={setScreen}
           />
         )}
-        {screen === "Settings" && <Settings />}
+        {screen === "Help" && <Help />}
+        {screen === "Settings" && <Settings theme={theme} onThemeChange={changeTheme} />}
       </main>
     </div>
   );

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-export const SCREENS = ["Dashboard", "Drives", "Scan", "Results", "Image", "Carve", "Settings"] as const;
+export const SCREENS = ["Dashboard", "Drives", "Scan", "Results", "Image", "Carve", "Help", "Settings"] as const;
 export type Screen = (typeof SCREENS)[number];
 
 /** Workflow step numbers shown in the sidebar (Dashboard is the hub). */
@@ -11,6 +11,7 @@ const STEP_LABEL: Record<Screen, string | null> = {
   Results: "3",
   Image: "4",
   Carve: "5",
+  Help: null,
   Settings: "6",
 };
 
@@ -78,6 +79,13 @@ const ICONS: Record<Screen, ReactNode> = {
       <circle cx="6" cy="18" r="2.6" />
       <line x1="8.2" y1="7.8" x2="20" y2="19" />
       <line x1="8.2" y1="16.2" x2="20" y2="5" />
+    </>
+  ),
+  Help: (
+    <>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M9.5 9.3A2.6 2.6 0 1 1 12 12.4V14" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
     </>
   ),
   Settings: (

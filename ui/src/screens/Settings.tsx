@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { errorText, inTauri } from "../hooks/useDevices";
-import { loadPrefs, savePrefs } from "../lib/prefs";
+import { loadPrefs, savePrefs, type Theme } from "../lib/prefs";
 import { APP_VERSION, type DeviceInfo } from "../types";
 
 /** Commands registered in `src-tauri/src/lib.rs` (`generate_handler!`). */
@@ -17,9 +17,16 @@ const BACKEND_COMMANDS = [
   "save_session",
   "load_session",
   "recover_from_session",
+  "preview_entry",
+  "preview_bytes",
 ];
 
-export function Settings() {
+interface SettingsProps {
+  theme: Theme;
+  onThemeChange: (theme: Theme) => void;
+}
+
+export function Settings({ theme, onThemeChange }: SettingsProps) {
   const [engineStatus, setEngineStatus] = useState<string>("checking…");
   const [engineOk, setEngineOk] = useState<boolean | null>(null);
   const [destFolder, setDestFolder] = useState(() => loadPrefs().defaultDestFolder);
@@ -57,7 +64,7 @@ export function Settings() {
   }, []);
 
   function onSave() {
-    savePrefs({ defaultDestFolder: destFolder.trim(), reportByDefault });
+    savePrefs({ defaultDestFolder: destFolder.trim(), reportByDefault, theme });
     setSaved(true);
   }
 
@@ -118,10 +125,41 @@ export function Settings() {
               (size + first-1MiB hash), for both load and recover-from-session.
             </li>
             <li>Encrypted NTFS data is refused; LZNT1 decompression is bounds-checked.</li>
+            <li>
+              Before writing, the backend checks destination free space and refuses when it is
+              provably insufficient; previews are bounded to 256 KiB in memory (no temp files).
+            </li>
             <li>Long operations stream <code>progress</code> events and support <code>cancel</code>.</li>
           </ul>
 
           <h3>Default preferences</h3>
+          <span className="field-label">Theme</span>
+          <p className="row" style={{ marginTop: 0 }}>
+            <label>
+              <input
+                type="radio"
+                name="mdrs-theme"
+                checked={theme === "dark"}
+                onChange={() => {
+                  onThemeChange("dark");
+                  setSaved(false);
+                }}
+              />{" "}
+              Dark
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="mdrs-theme"
+                checked={theme === "light"}
+                onChange={() => {
+                  onThemeChange("light");
+                  setSaved(false);
+                }}
+              />{" "}
+              Light
+            </label>
+          </p>
           <span className="field-label">Default destination folder</span>
           <input
             type="text"

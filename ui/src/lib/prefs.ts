@@ -2,15 +2,19 @@
  * sent to the backend except as ordinary path/toggle values the user
  * already controls on each screen. */
 
+export type Theme = "dark" | "light";
+
 export interface UiPrefs {
   /** Default recovery/extract destination folder ("" = unset). */
   defaultDestFolder: string;
   /** Offer a recovery report by default on the Results screen. */
   reportByDefault: boolean;
+  /** UI colour theme (default: the dark slate theme). */
+  theme: Theme;
 }
 
 const KEY = "mdrs-ui-prefs-v1";
-const DEFAULTS: UiPrefs = { defaultDestFolder: "", reportByDefault: false };
+const DEFAULTS: UiPrefs = { defaultDestFolder: "", reportByDefault: false, theme: "dark" };
 
 export function loadPrefs(): UiPrefs {
   try {
@@ -21,6 +25,7 @@ export function loadPrefs(): UiPrefs {
       defaultDestFolder:
         typeof parsed.defaultDestFolder === "string" ? parsed.defaultDestFolder : "",
       reportByDefault: parsed.reportByDefault === true,
+      theme: parsed.theme === "light" ? "light" : "dark",
     };
   } catch {
     return { ...DEFAULTS };

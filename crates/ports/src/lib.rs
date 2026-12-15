@@ -2,6 +2,7 @@
 //! There is deliberately NO write method anywhere in this crate.
 
 pub mod discovery;
+pub mod space;
 
 use std::fmt;
 

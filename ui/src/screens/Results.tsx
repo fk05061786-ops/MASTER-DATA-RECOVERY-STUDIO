@@ -8,6 +8,7 @@ import {
   sourceReady,
   type SourceControls,
 } from "../components/SourcePicker";
+import { PreviewModal } from "../components/PreviewModal";
 import { errorText, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { dedupeName, entryName, joinPath, sanitizeFileName } from "../lib/paths";
@@ -16,6 +17,7 @@ import {
   formatBytes,
   selectionFields,
   type LoadSessionResult,
+  type PreviewResultInfo,
   type RecoverFromSessionResult,
   type RecoverResultInfo,
   type SaveSessionResult,
@@ -59,6 +61,10 @@ export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: Resu
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState("");
   const [opLog, setOpLog] = useState<OpLogEntry[]>([]);
+  const [previewTitle, setPreviewTitle] = useState<string | null>(null);
+  const [previewResult, setPreviewResult] = useState<PreviewResultInfo | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
 
   // --- session drawer state ---
   const [sessionOpen, setSessionOpen] = useState(false);
@@ -126,6 +132,24 @@ export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: Resu
     const p = reportPath.trim();
     if (p) return p;
     return destFolder.trim() ? joinPath(destFolder, "mdrs-recovery-report.txt") : null;
+  }
+
+  async function runPreview(e: ScanEntryInfo) {
+    if (!scanCtx) return;
+    setPreviewTitle(e.path);
+    setPreviewResult(null);
+    setPreviewError(null);
+    setPreviewLoading(true);
+    try {
+      const res = await invoke<PreviewResultInfo>("preview_entry", {
+        request: { ...selectionFields(scanCtx.selection), entryPath: e.path },
+      });
+      setPreviewResult(res);
+    } catch (err) {
+      setPreviewError(errorText(err));
+    } finally {
+      setPreviewLoading(false);
+    }
   }
 
   async function recoverBatch(targets: { e: ScanEntryInfo; i: number }[]) {
@@ -376,6 +400,7 @@ export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: Resu
                     <th>Status</th>
                     <th>Confidence</th>
                     <th>First cluster</th>
+                    <th>Preview</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -412,6 +437,15 @@ export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: Resu
                         )}
                       </td>
                       <td className="cluster-cell mono">{e.firstCluster}</td>
+                      <td>
+                        <button
+                          type="button"
+                          disabled={anyBusy}
+                          onClick={() => void runPreview(e)}
+                        >
+                          Preview
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -465,6 +499,24 @@ export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: Resu
                 </button>
               )}
             </div>
+            {prefs.defaultDestFolder && destFolder !== prefs.defaultDestFolder && (
+              <div className="row mt">
+                <button type="button" onClick={() => setDestFolder(prefs.defaultDestFolder)}>
+                  Use default destination folder
+                </button>
+              </div>
+            )}
+            {destFolder.trim() ? (
+              <p className="mt" style={{ color: "var(--muted)", marginBottom: 0 }}>
+                Destination folder must already exist; outputs are new files and the backend
+                checks free space before recovery.
+              </p>
+            ) : (
+              <p className="warn-note mt">
+                Enter a destination folder that already exists — outputs are new files and the
+                backend checks free space before recovery.
+              </p>
+            )}
             {reportEnabled && (
               <div className="action-bar-row mt">
                 <input
@@ -680,6 +732,16 @@ export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: Resu
           </div>
         )}
       </div>
+      {previewTitle && (
+        <PreviewModal
+          title={previewTitle}
+          unverified={false}
+          loading={previewLoading}
+          error={previewError}
+          result={previewResult}
+          onClose={() => setPreviewTitle(null)}
+        />
+      )}
     </section>
   );
 }
