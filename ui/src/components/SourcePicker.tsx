@@ -1,4 +1,5 @@
-import type { DeviceInfo, SourceKind } from "../types";
+import { formatBytes, type DeviceInfo, type SourceKind } from "../types";
+import { isWindowsPlatform } from "../hooks/useDevices";
 
 /** Controlled source-selection state, owned by App and shared across screens. */
 export interface SourceControls {
@@ -20,6 +21,10 @@ interface SourcePickerProps {
   imagePath: string;
   onImagePathChange: (path: string) => void;
   devices: DeviceInfo[];
+  /** Device-list fetch state (lifted via useDevices in App). All optional. */
+  devicesLoading?: boolean;
+  devicesError?: string | null;
+  onRefreshDevices?: () => void;
 }
 
 /**
@@ -29,8 +34,27 @@ interface SourcePickerProps {
  * validates them exactly like device ids.
  */
 export function SourcePicker(props: SourcePickerProps) {
-  const { idPrefix, kind, onKindChange, deviceId, onDeviceChange, imagePath, onImagePathChange, devices } =
-    props;
+  const {
+    idPrefix,
+    kind,
+    onKindChange,
+    deviceId,
+    onDeviceChange,
+    imagePath,
+    onImagePathChange,
+    devices,
+    devicesLoading = false,
+    devicesError = null,
+    onRefreshDevices,
+  } = props;
+
+  const selectedMissing =
+    deviceId !== "" && !devicesLoading && !devices.some((d) => d.id === deviceId);
+  const showUnavailable =
+    selectedMissing && devices.length > 0 && !devicesError;
+  const showEmptyGuidance = !devicesLoading && !devicesError && devices.length === 0;
+  const onWindows = isWindowsPlatform();
+
   return (
     <div className="source-picker">
       <div className="source-modes">
@@ -54,14 +78,72 @@ export function SourcePicker(props: SourcePickerProps) {
         </label>
       </div>
       {kind === "device" ? (
-        <select value={deviceId} onChange={(e) => onDeviceChange(e.target.value)}>
-          <option value="">Select a device…</option>
-          {devices.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.name} ({d.id})
+        <>
+          <select
+            value={deviceId}
+            disabled={devicesLoading}
+            onChange={(e) => onDeviceChange(e.target.value)}
+          >
+            <option value="">
+              {devicesLoading ? "Loading devices…" : "Select a device…"}
             </option>
-          ))}
-        </select>
+            {selectedMissing && (
+              <option value={deviceId} disabled>
+                (unavailable: {deviceId})
+              </option>
+            )}
+            {devices.map((d) => (
+              <option key={d.id} value={d.id}>
+                {d.sizeBytes !== null ? `${d.name} — ${formatBytes(d.sizeBytes)}` : d.name}
+              </option>
+            ))}
+          </select>
+          {devicesLoading && <p className="loading source-hint">Loading devices…</p>}
+          {!devicesLoading && devicesError && (
+            <div className="source-hint">
+              <p className="error">Could not list devices: {devicesError}</p>
+              {onRefreshDevices && (
+                <button type="button" onClick={() => onRefreshDevices()}>
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+          {!devicesLoading && !devicesError && showEmptyGuidance && (
+            <div className="source-hint">
+              <p className="warn-note">
+                No physical drives visible.
+                {onWindows
+                  ? " On Windows, a non-elevated launch can hide physical drives (raw-drive access is denied without Administrator) — restart the app as Administrator to scan a physical drive."
+                  : " Physical drives may require Administrator/root privileges to enumerate."}{" "}
+                Or use an Image file (.img / .dd / .raw), which never needs elevation.
+              </p>
+              <div className="row">
+                {onRefreshDevices && (
+                  <button type="button" onClick={() => onRefreshDevices()}>
+                    Refresh devices
+                  </button>
+                )}
+                <button type="button" onClick={() => onKindChange("image")}>
+                  Switch to Image file
+                </button>
+              </div>
+            </div>
+          )}
+          {showUnavailable && (
+            <p className="warn-note source-hint">
+              Selected device is not in the current list (unplugged, or not visible without
+              Administrator on Windows). Refresh, pick another device, or switch to Image file.
+            </p>
+          )}
+          {!devicesLoading && !devicesError && devices.length > 0 && onRefreshDevices && (
+            <div className="row source-hint">
+              <button type="button" onClick={() => onRefreshDevices()}>
+                Refresh devices
+              </button>
+            </div>
+          )}
+        </>
       ) : (
         <input
           type="text"

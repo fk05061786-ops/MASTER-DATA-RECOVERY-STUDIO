@@ -521,6 +521,11 @@ input[type="radio"] {
   accent-color: var(--accent-strong);
 }
 
+select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 label {
   color: var(--muted);
 }
@@ -571,6 +576,10 @@ label {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.source-picker .source-hint {
+  margin-top: 8px;
 }
 
 /* ---------- pills & badges ---------- */

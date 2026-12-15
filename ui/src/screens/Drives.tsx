@@ -1,23 +1,31 @@
 import type { SourceControls } from "../components/SourcePicker";
-import { useDevices } from "../hooks/useDevices";
+import type { DevicesState } from "../hooks/useDevices";
 import { formatBytes } from "../types";
 
 interface DrivesProps {
   sourceProps: SourceControls;
+  devicesState: DevicesState;
 }
 
-export function Drives({ sourceProps }: DrivesProps) {
-  const { devices, loading, error, isTauri, refresh } = useDevices();
+export function Drives({ sourceProps, devicesState }: DrivesProps) {
+  const { devices, loading, error, isTauri, refresh } = devicesState;
 
   function selectDevice(id: string) {
     sourceProps.onDeviceChange(id);
     sourceProps.onKindChange("device");
   }
 
-  function selectImage(path: string) {
-    sourceProps.onImagePathChange(path);
+  // Typing an image path must not flip the global source mode on every
+  // keystroke; the path is adopted only via the explicit button below.
+  function applyImage() {
     sourceProps.onKindChange("image");
   }
+
+  const staleSelection =
+    sourceProps.kind === "device" &&
+    sourceProps.deviceId !== "" &&
+    !loading &&
+    !devices.some((d) => d.id === sourceProps.deviceId);
 
   const maxSize = devices.reduce((m, d) => Math.max(m, d.sizeBytes ?? 0), 0);
 
@@ -43,8 +51,22 @@ export function Drives({ sourceProps }: DrivesProps) {
           {error && <p className="error">Error: {error}</p>}
           {!loading && !error && devices.length === 0 && (
             <p className="empty-state">
-              No devices found. On Windows, physical-drive discovery may return nothing for a
-              non-elevated user — disk image files (below) always work.
+              No devices found. On Windows, a non-elevated launch can hide physical drives
+              (raw-drive access is denied without Administrator) — restart the app as
+              Administrator to scan a physical drive, or use an Image file (below), which never
+              needs elevation.
+            </p>
+          )}
+          {!loading && !error && devices.length > 0 && (
+            <p className="loading">
+              {devices.length} device(s) found.
+            </p>
+          )}
+          {staleSelection && (
+            <p className="warn-note">
+              Previously selected device <span className="mono">{sourceProps.deviceId}</span> is
+              no longer listed (unplugged, or not visible without Administrator on Windows).
+              Pick another device above, or use an image file below.
             </p>
           )}
           {devices.length > 0 && (
@@ -100,16 +122,43 @@ export function Drives({ sourceProps }: DrivesProps) {
           type="text"
           className="mono"
           value={sourceProps.imagePath}
-          onChange={(e) => selectImage(e.target.value)}
+          onChange={(e) => sourceProps.onImagePathChange(e.target.value)}
           placeholder="Path to disk image (.img / .dd / .raw)"
           size={64}
         />
+        <div className="row mt">
+          <button
+            type="button"
+            onClick={applyImage}
+            disabled={
+              !sourceProps.imagePath.trim() ||
+              (sourceProps.kind === "image" && sourceProps.imagePath.trim() !== "")
+            }
+          >
+            Use image file as source
+          </button>
+          {sourceProps.kind === "image" && sourceProps.imagePath.trim() && (
+            <span className="pill pill-verified">Image file is the current source</span>
+          )}
+        </div>
         <p className="mt">
           {sourceProps.kind === "image" ? (
             sourceProps.imagePath.trim() ? (
               <>
                 Selected image: <span className="mono">{sourceProps.imagePath.trim()}</span>{" "}
                 <span className="badge">READ-ONLY PROTECTED</span>
+                {sourceProps.deviceId && (
+                  <>
+                    {" "}
+                    Device retained: <span className="mono">{sourceProps.deviceId}</span> (switch
+                    back in the picker on Scan/Image/Carve)
+                  </>
+                )}
+              </>
+            ) : sourceProps.deviceId ? (
+              <>
+                No image selected yet. Device retained:{" "}
+                <span className="mono">{sourceProps.deviceId}</span>
               </>
             ) : (
               "No image selected yet."

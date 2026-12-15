@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { SafetyBanner } from "./components/SafetyBanner";
 import { Sidebar, type Screen } from "./components/Sidebar";
 import { describeSource } from "./components/SourcePicker";
@@ -9,7 +9,7 @@ import { Scan } from "./screens/Scan";
 import { Image } from "./screens/Image";
 import { Carve } from "./screens/Carve";
 import { Settings } from "./screens/Settings";
-import { inTauri } from "./hooks/useDevices";
+import { inTauri, useDevices } from "./hooks/useDevices";
 import type { ScanResultInfo, SourceKind, SourceSelection } from "./types";
 
 /** The last completed scan, handed from Scan to Results. */
@@ -45,6 +45,15 @@ export function App() {
   const [deviceId, setDeviceId] = useState("");
   const [imagePath, setImagePath] = useState("");
   const [scanCtx, setScanCtx] = useState<ScanContext | null>(null);
+  // Single shared device list for every screen (was fetched per-screen).
+  const devicesState = useDevices();
+  const refreshDevices = devicesState.refresh;
+
+  // Re-list devices when entering the screens that pick a source drive, so
+  // newly attached USB media appears without an app restart.
+  useEffect(() => {
+    if (screen === "Drives" || screen === "Scan") void refreshDevices();
+  }, [screen, refreshDevices]);
 
   const sourceProps = {
     kind: sourceKind,
@@ -88,16 +97,25 @@ export function App() {
         </header>
         <SafetyBanner />
         {screen === "Dashboard" && (
-          <Dashboard onNavigate={setScreen} sourceProps={sourceProps} />
+          <Dashboard onNavigate={setScreen} sourceProps={sourceProps} devicesState={devicesState} />
         )}
-        {screen === "Drives" && <Drives sourceProps={sourceProps} />}
+        {screen === "Drives" && <Drives sourceProps={sourceProps} devicesState={devicesState} />}
         {screen === "Scan" && (
-          <Scan sourceProps={sourceProps} onScanComplete={handleScanComplete} />
+          <Scan
+            sourceProps={sourceProps}
+            devicesState={devicesState}
+            onScanComplete={handleScanComplete}
+          />
         )}
-        {screen === "Image" && <Image sourceProps={sourceProps} />}
-        {screen === "Carve" && <Carve sourceProps={sourceProps} />}
+        {screen === "Image" && <Image sourceProps={sourceProps} devicesState={devicesState} />}
+        {screen === "Carve" && <Carve sourceProps={sourceProps} devicesState={devicesState} />}
         {screen === "Results" && (
-          <Results sourceProps={sourceProps} scanCtx={scanCtx} onNavigate={setScreen} />
+          <Results
+            sourceProps={sourceProps}
+            devicesState={devicesState}
+            scanCtx={scanCtx}
+            onNavigate={setScreen}
+          />
         )}
         {screen === "Settings" && <Settings />}
       </main>

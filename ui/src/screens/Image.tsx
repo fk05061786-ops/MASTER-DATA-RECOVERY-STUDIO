@@ -6,16 +6,23 @@ import {
   sourceReady,
   type SourceControls,
 } from "../components/SourcePicker";
-import { errorText, useDevices } from "../hooks/useDevices";
+import { errorText, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { formatBytes, selectionFields, type ImageResultInfo } from "../types";
 
 interface ImageProps {
   sourceProps: SourceControls;
+  devicesState: DevicesState;
 }
 
-export function Image({ sourceProps }: ImageProps) {
-  const { devices, isTauri } = useDevices();
+export function Image({ sourceProps, devicesState }: ImageProps) {
+  const {
+    devices,
+    loading: devicesLoading,
+    error: devicesError,
+    isTauri,
+    refresh: refreshDevices,
+  } = devicesState;
   const { progress, begin, end, cancel } = useOperation(isTauri);
   const [outputPath, setOutputPath] = useState("");
   const [mapPath, setMapPath] = useState("");
@@ -83,7 +90,14 @@ export function Image({ sourceProps }: ImageProps) {
             <span className="badge">READ-ONLY PROTECTED</span>
           </div>
           <div className="mt">
-            <SourcePicker idPrefix="image" {...sourceProps} devices={devices} />
+            <SourcePicker
+              idPrefix="image"
+              {...sourceProps}
+              devices={devices}
+              devicesLoading={devicesLoading}
+              devicesError={devicesError}
+              onRefreshDevices={() => void refreshDevices()}
+            />
           </div>
           <span className="field-label">Output image (.img)</span>
           <input

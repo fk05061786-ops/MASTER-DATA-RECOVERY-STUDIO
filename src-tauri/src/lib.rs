@@ -784,6 +784,7 @@ fn recover_blocking(
     let outcome: Result<RecoverResultInfo, String> = match result {
         Ok(n) if n == entry.size => Ok(make_recover_result(&target, entry, n, &out_name)),
         Ok(n) => {
+            drop(out_file);
             let _ = std::fs::remove_file(&out_file_path);
             Err(sanitize(
                 &format!("size mismatch: wrote {n}, expected {}", entry.size),
@@ -791,6 +792,7 @@ fn recover_blocking(
             ))
         }
         Err(e) => {
+            drop(out_file);
             let _ = std::fs::remove_file(&out_file_path);
             Err(sanitize(&format!("recover failed: {e}"), 512))
         }
@@ -961,8 +963,18 @@ fn create_image_blocking(
     }
     .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
     let mut map = if map_exists {
-        mdrs_engine::imaging::ImageMap::load(&map_full)
-            .map_err(|e| format!("cannot load map: {e}"))?
+        match mdrs_engine::imaging::ImageMap::load(&map_full) {
+            Ok(m) => m,
+            Err(e) => {
+                // A fresh image with no map is an orphan that would block
+                // retry; remove it. Never touch an existing resume pair.
+                if !out_exists {
+                    drop(file);
+                    let _ = std::fs::remove_file(&out_full);
+                }
+                return Err(format!("cannot load map: {e}"));
+            }
+        }
     } else {
         mdrs_engine::imaging::ImageMap::new()
     };
@@ -971,9 +983,27 @@ fn create_image_blocking(
         ..Default::default()
     };
     let sector_size = opts.sector_size;
-    let report =
-        mdrs_engine::imaging::image_device(dev.as_ref(), &mut file, &mut map, &opts, token, sink)
-            .map_err(|e| sanitize(&format!("imaging failed: {e}"), 512))?;
+    let report = match mdrs_engine::imaging::image_device(
+        dev.as_ref(),
+        &mut file,
+        &mut map,
+        &opts,
+        token,
+        sink,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            // If imaging failed before the first map was saved, a fresh
+            // image file with no map is an orphan that blocks retry; remove
+            // it. If a map exists the pair is resumable — keep both, and
+            // never delete a pre-existing resume image.
+            if !out_exists && !map_full.exists() {
+                drop(file);
+                let _ = std::fs::remove_file(&out_full);
+            }
+            return Err(sanitize(&format!("imaging failed: {e}"), 512));
+        }
+    };
     Ok(make_image_result(
         &report,
         &out_name,
@@ -1099,6 +1129,7 @@ fn extract_carve_blocking(
     let bytes = match written {
         Ok(n) if n == hit.size => n,
         Ok(n) => {
+            drop(out_file);
             let _ = std::fs::remove_file(&out_file_path);
             return Err(sanitize(
                 &format!("size mismatch: wrote {n}, expected {}", hit.size),
@@ -1106,6 +1137,7 @@ fn extract_carve_blocking(
             ));
         }
         Err(e) => {
+            drop(out_file);
             let _ = std::fs::remove_file(&out_file_path);
             return Err(sanitize(&format!("carve extract failed: {e}"), 512));
         }
@@ -1308,9 +1340,14 @@ fn recover_from_session_blocking(
         .open(&out_file_path)
         .map_err(|e| format!("cannot create output (it must not exist): {e}"))?;
     let bytes_written = if entry.fs == mdrs_engine::session::SessionFs::Carve {
-        let kind = entry
-            .carve_kind
-            .ok_or_else(|| "session carve entry missing kind".to_string())?;
+        let kind = match entry.carve_kind {
+            Some(k) => k,
+            None => {
+                drop(out_file);
+                let _ = std::fs::remove_file(&out_file_path);
+                return Err("session carve entry missing kind".to_string());
+            }
+        };
         let hit = mdrs_engine::carve::CarveResult {
             offset: entry.carve_offset,
             size: entry.size,
@@ -1326,6 +1363,7 @@ fn recover_from_session_blocking(
         match n {
             Ok(n) if n == entry.size => n,
             Ok(n) => {
+                drop(out_file);
                 let _ = std::fs::remove_file(&out_file_path);
                 return Err(sanitize(
                     &format!("size mismatch: wrote {n}, expected {}", entry.size),
@@ -1333,12 +1371,20 @@ fn recover_from_session_blocking(
                 ));
             }
             Err(e) => {
+                drop(out_file);
                 let _ = std::fs::remove_file(&out_file_path);
                 return Err(sanitize(&format!("recover failed: {e}"), 512));
             }
         }
     } else {
-        let target = open_target(dev.as_ref())?;
+        let target = match open_target(dev.as_ref()) {
+            Ok(t) => t,
+            Err(e) => {
+                drop(out_file);
+                let _ = std::fs::remove_file(&out_file_path);
+                return Err(e);
+            }
+        };
         let fs_matches = matches!(
             (entry.fs, &target),
             (mdrs_engine::session::SessionFs::Fat32, Target::Fat32(_))
@@ -1346,6 +1392,7 @@ fn recover_from_session_blocking(
                 | (mdrs_engine::session::SessionFs::Ntfs, Target::Ntfs(_))
         );
         if !fs_matches {
+            drop(out_file);
             let _ = std::fs::remove_file(&out_file_path);
             return Err("session entry filesystem does not match source".into());
         }
@@ -1357,8 +1404,16 @@ fn recover_from_session_blocking(
             confidence: entry.confidence,
         };
         let mut control = Control::new(token, sink);
-        let n = recover_entry(dev.as_ref(), &target, &sr, &mut out_file, &mut control)?;
+        let n = match recover_entry(dev.as_ref(), &target, &sr, &mut out_file, &mut control) {
+            Ok(n) => n,
+            Err(e) => {
+                drop(out_file);
+                let _ = std::fs::remove_file(&out_file_path);
+                return Err(e);
+            }
+        };
         if n != entry.size {
+            drop(out_file);
             let _ = std::fs::remove_file(&out_file_path);
             return Err(sanitize(
                 &format!("size mismatch: wrote {n}, expected {}", entry.size),
@@ -1404,7 +1459,9 @@ fn recover_from_session_blocking(
             mdrs_engine::session::SessionFs::Carve => "carve",
         }
         .to_string(),
-        confidence: mdrs_engine::report::confidence_label(entry.confidence).to_string(),
+        // Local label (not report::confidence_label) so the UI sees the same
+        // "Live"/"BestEffortGuess"/"Carved" casing as scan/recover results.
+        confidence: confidence_label(entry.confidence).to_string(),
         bytes_written,
         output_name: sanitize(&out_name.to_string_lossy(), 256),
     })
@@ -2039,7 +2096,7 @@ mod tests {
         assert!(res.is_ok(), "{res:?}");
         let info = res.unwrap();
         assert_eq!(info.filesystem, "fat32");
-        assert_eq!(info.confidence, "LIVE");
+        assert_eq!(info.confidence, "Live");
         assert_eq!(info.bytes_written, 10);
     }
 }

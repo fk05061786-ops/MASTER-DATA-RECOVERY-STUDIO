@@ -2,8 +2,13 @@ import { useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { ScanContext } from "../App";
 import type { Screen } from "../components/Sidebar";
-import { SourcePicker, sourceReady, type SourceControls } from "../components/SourcePicker";
-import { errorText, useDevices } from "../hooks/useDevices";
+import {
+  SourcePicker,
+  describeSource,
+  sourceReady,
+  type SourceControls,
+} from "../components/SourcePicker";
+import { errorText, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { dedupeName, entryName, joinPath, sanitizeFileName } from "../lib/paths";
 import { loadPrefs } from "../lib/prefs";
@@ -20,6 +25,7 @@ import {
 
 interface ResultsProps {
   sourceProps: SourceControls;
+  devicesState: DevicesState;
   scanCtx: ScanContext | null;
   onNavigate: (screen: Screen) => void;
 }
@@ -32,8 +38,14 @@ interface OpLogEntry {
 
 type ChipFilter = "all" | "live" | "deleted" | "unverified";
 
-export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
-  const { devices, isTauri } = useDevices();
+export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: ResultsProps) {
+  const {
+    devices,
+    loading: devicesLoading,
+    error: devicesError,
+    isTauri,
+    refresh: refreshDevices,
+  } = devicesState;
   const { progress, begin, end, cancel } = useOperation(isTauri);
   const prefs = useMemo(() => loadPrefs(), []);
 
@@ -146,7 +158,7 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
             path: e.path,
             ok: true,
             message: `Wrote ${formatBytes(res.bytesWritten)} to ${res.outputName} (${res.filesystem}, ${res.confidence}${
-              res.confidence === "Live" ? "" : " — UNVERIFIED"
+              res.confidence.toLowerCase() === "live" ? "" : " — UNVERIFIED"
             })`,
           },
         ]);
@@ -260,6 +272,15 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
     sourceProps.imagePath,
   );
   const anyBusy = busy || sessionBusy;
+  const liveSourceDesc = describeSource(
+    sourceProps.kind,
+    sourceProps.deviceId,
+    sourceProps.imagePath,
+  );
+  const scanSourceDesc = scanCtx
+    ? describeSource(scanCtx.selection.kind, scanCtx.selection.deviceId, scanCtx.selection.imagePath)
+    : null;
+  const sourceMismatch = scanSourceDesc !== null && liveSourceDesc !== scanSourceDesc;
 
   const chips: { id: ChipFilter; label: string; count: number }[] = [
     { id: "all", label: "All", count: counts.all },
@@ -297,6 +318,13 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
                 : scanCtx.selection.imagePath}
             </span>
           </p>
+          {sourceMismatch && (
+            <p className="warn-note">
+              Current source selection (<span className="mono">{liveSourceDesc}</span>) differs
+              from the scanned source (<span className="mono">{scanSourceDesc}</span>). Recovery
+              below still uses the scanned source; the session drawer uses the current selection.
+            </p>
+          )}
 
           <div className="filters" role="group" aria-label="Result filters">
             <input
@@ -543,7 +571,14 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
                   </p>
                 )}
                 <span className="field-label">Source to verify against</span>
-                <SourcePicker idPrefix="results-session" {...sourceProps} devices={devices} />
+                <SourcePicker
+                  idPrefix="results-session"
+                  {...sourceProps}
+                  devices={devices}
+                  devicesLoading={devicesLoading}
+                  devicesError={devicesError}
+                  onRefreshDevices={() => void refreshDevices()}
+                />
                 <button
                   type="button"
                   className="primary"
@@ -635,7 +670,7 @@ export function Results({ sourceProps, scanCtx, onNavigate }: ResultsProps) {
                         Wrote {formatBytes(sessRecoverResult.bytesWritten)} to{" "}
                         <span className="mono">{sessRecoverResult.outputName}</span> (
                         {sessRecoverResult.filesystem}, {sessRecoverResult.confidence}
-                        {sessRecoverResult.confidence === "Live" ? "" : " — UNVERIFIED"})
+                        {sessRecoverResult.confidence.toLowerCase() === "live" ? "" : " — UNVERIFIED"})
                       </p>
                     )}
                   </>

@@ -6,20 +6,27 @@ import {
   sourceReady,
   type SourceControls,
 } from "../components/SourcePicker";
-import { errorText, useDevices } from "../hooks/useDevices";
+import { errorText, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { formatBytes, selectionFields, type ScanResultInfo } from "../types";
 
 interface ScanProps {
   sourceProps: SourceControls;
+  devicesState: DevicesState;
   onScanComplete: (
     selection: { kind: SourceControls["kind"]; deviceId: string; imagePath: string },
     result: ScanResultInfo,
   ) => void;
 }
 
-export function Scan({ sourceProps, onScanComplete }: ScanProps) {
-  const { devices, isTauri } = useDevices();
+export function Scan({ sourceProps, devicesState, onScanComplete }: ScanProps) {
+  const {
+    devices,
+    loading: devicesLoading,
+    error: devicesError,
+    isTauri,
+    refresh: refreshDevices,
+  } = devicesState;
   const { progress, begin, end, cancel } = useOperation(isTauri);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -81,7 +88,14 @@ export function Scan({ sourceProps, onScanComplete }: ScanProps) {
           {!ready && <span className="warn-note">Pick a device or enter an image path to enable scanning.</span>}
         </div>
         <div className="mt">
-          <SourcePicker idPrefix="scan" {...sourceProps} devices={devices} />
+          <SourcePicker
+            idPrefix="scan"
+            {...sourceProps}
+            devices={devices}
+            devicesLoading={devicesLoading}
+            devicesError={devicesError}
+            onRefreshDevices={() => void refreshDevices()}
+          />
         </div>
         <div className="row">
           <button type="button" className="primary cta" onClick={() => void runScan()} disabled={running || !ready}>

@@ -6,7 +6,7 @@ import {
   sourceReady,
   type SourceControls,
 } from "../components/SourcePicker";
-import { errorText, useDevices } from "../hooks/useDevices";
+import { errorText, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { carveExtension, joinPath } from "../lib/paths";
 import { loadPrefs } from "../lib/prefs";
@@ -20,13 +20,20 @@ import {
 
 interface CarveProps {
   sourceProps: SourceControls;
+  devicesState: DevicesState;
 }
 
 const KINDS = ["png", "jpeg", "pdf"] as const;
 type CarveKindFilter = (typeof KINDS)[number];
 
-export function Carve({ sourceProps }: CarveProps) {
-  const { devices, isTauri } = useDevices();
+export function Carve({ sourceProps, devicesState }: CarveProps) {
+  const {
+    devices,
+    loading: devicesLoading,
+    error: devicesError,
+    isTauri,
+    refresh: refreshDevices,
+  } = devicesState;
   const { progress, begin, end, cancel } = useOperation(isTauri);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -149,7 +156,14 @@ export function Carve({ sourceProps }: CarveProps) {
             <span className="badge">READ-ONLY PROTECTED</span>
           </div>
           <div className="mt">
-            <SourcePicker idPrefix="carve" {...sourceProps} devices={devices} />
+            <SourcePicker
+              idPrefix="carve"
+              {...sourceProps}
+              devices={devices}
+              devicesLoading={devicesLoading}
+              devicesError={devicesError}
+              onRefreshDevices={() => void refreshDevices()}
+            />
           </div>
           <span className="field-label">Signature display filter</span>
           <p className="row" style={{ margin: 0 }}>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { DeviceInfo } from "../types";
 
@@ -11,23 +11,33 @@ export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+export function isWindowsPlatform(): boolean {
+  return typeof navigator !== "undefined" && /Win/.test(navigator.userAgent);
+}
+
 export function useDevices() {
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const isTauri = inTauri();
+  // Incremented per refresh so a slow earlier request cannot overwrite a
+  // newer result (navigation + manual refresh can overlap).
+  const requestSeq = useRef(0);
 
   const refresh = useCallback(async () => {
     if (!inTauri()) return;
+    const seq = ++requestSeq.current;
     setLoading(true);
     setError(null);
     try {
       const result = await invoke<DeviceInfo[]>("list_devices");
-      setDevices(result);
+      if (seq !== requestSeq.current) return;
+      setDevices(Array.isArray(result) ? result : []);
     } catch (e) {
+      if (seq !== requestSeq.current) return;
       setError(errorText(e));
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, []);
 
@@ -37,3 +47,5 @@ export function useDevices() {
 
   return { devices, loading, error, isTauri, refresh };
 }
+
+export type DevicesState = ReturnType<typeof useDevices>;

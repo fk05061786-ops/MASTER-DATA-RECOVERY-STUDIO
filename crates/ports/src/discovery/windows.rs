@@ -1,5 +1,9 @@
 //! Windows discovery via CreateFileW + DeviceIoControl (read-only IOCTLs).
 //! Opens each `\\.\PhysicalDriveN` with GENERIC_READ only — never GENERIC_WRITE.
+//! When that open is denied (ERROR_ACCESS_DENIED for a non-elevated user),
+//! discovery retries with a zero-access query-only handle: it cannot read or
+//! write sectors (so scanning a physical drive still needs elevation), but
+//! the descriptor/layout IOCTLs below work on it, so the drive still lists.
 
 use super::{Discovery, DiscoveryError, Partition, PhysicalDisk};
 use std::ffi::c_void;
@@ -17,7 +21,7 @@ use windows::Win32::System::Ioctl::{
 use windows::Win32::System::IO::DeviceIoControl;
 
 const GENERIC_READ: u32 = 0x8000_0000;
-const MAX_PROBE_DRIVES: u32 = 16;
+const MAX_PROBE_DRIVES: u32 = 32;
 const DESCRIPTOR_BUF: usize = 4096;
 const LAYOUT_BUF: usize = 64 * 1024;
 
@@ -27,18 +31,12 @@ pub(crate) fn discover() -> Result<Discovery, DiscoveryError> {
 
     for n in 0..MAX_PROBE_DRIVES {
         let id = format!("PhysicalDrive{n}");
-        let path: Vec<u16> = format!(r"\\.\{id}").encode_utf16().chain(Some(0)).collect();
-        let Ok(handle) = (unsafe {
-            CreateFileW(
-                PCWSTR(path.as_ptr()),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                None,
-                OPEN_EXISTING,
-                Default::default(),
-                None,
-            )
-        }) else {
+        // Prefer a GENERIC_READ handle; fall back to a zero-access handle so
+        // drives still enumerate for non-elevated users (see module docs).
+        // Absent drives fail both opens (ERROR_FILE_NOT_FOUND) and are skipped.
+        let Some(handle) = (unsafe { open_drive(&id, GENERIC_READ) })
+            .or_else(|| unsafe { open_drive(&id, 0) })
+        else {
             continue;
         };
         let _guard = Handle(handle);
@@ -63,6 +61,22 @@ pub(crate) fn discover() -> Result<Discovery, DiscoveryError> {
         physical_disks: disks,
         partitions,
     })
+}
+
+unsafe fn open_drive(id: &str, access: u32) -> Option<HANDLE> {
+    let path: Vec<u16> = format!(r"\\.\{id}").encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        CreateFileW(
+            PCWSTR(path.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    }
+    .ok()
 }
 
 struct Handle(HANDLE);

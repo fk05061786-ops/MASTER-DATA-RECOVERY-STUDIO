@@ -38,7 +38,9 @@ export function Settings() {
         const devices = await invoke<DeviceInfo[]>("list_devices");
         if (mounted) {
           setEngineStatus(
-            `reachable — read-only discovery returned ${devices.length} device(s); no device was opened`,
+            devices.length === 0
+              ? "reachable — read-only discovery returned 0 device(s); no device was opened — on Windows a non-elevated launch may hide physical drives; image files always work."
+              : `reachable — read-only discovery returned ${devices.length} device(s); no device was opened`,
           );
           setEngineOk(true);
         }
@@ -106,8 +108,10 @@ export function Settings() {
           <ul className="safety-list">
             <li>All sources (devices and image files) are opened <strong>read-only</strong> by the backend.</li>
             <li>
-              Outputs are created new (<code>create_new</code>) and refused if they would collide
-              with the source — recovered files, images, maps, reports and sessions alike.
+              Recovered files, images and maps are created new (<code>create_new</code>) and
+              refused if they would collide with the source; reports are appended atomically and
+              sessions saved atomically (replacing a prior session file at the same path) — but
+              never onto the source.
             </li>
             <li>
               Sessions are refused unless <code>verify_source</code> matches the selected source

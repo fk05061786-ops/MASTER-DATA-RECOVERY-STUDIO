@@ -2,12 +2,13 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Screen } from "../components/Sidebar";
 import { SourcePicker, sourceReady, type SourceControls } from "../components/SourcePicker";
-import { errorText, useDevices } from "../hooks/useDevices";
+import { errorText, type DevicesState } from "../hooks/useDevices";
 import { formatBytes, selectionFields, type LoadSessionResult, type SessionInfoResult } from "../types";
 
 interface DashboardProps {
   onNavigate: (screen: Screen) => void;
   sourceProps: SourceControls;
+  devicesState: DevicesState;
 }
 
 const WORKFLOW: { screen: Screen; step: string; title: string; blurb: string }[] = [
@@ -17,8 +18,14 @@ const WORKFLOW: { screen: Screen; step: string; title: string; blurb: string }[]
   { screen: "Image", step: "STEP 4", title: "Image media", blurb: "Bit-for-bit image with a bad-sector map (resumable), or carve next." },
 ];
 
-export function Dashboard({ onNavigate, sourceProps }: DashboardProps) {
-  const { devices, isTauri } = useDevices();
+export function Dashboard({ onNavigate, sourceProps, devicesState }: DashboardProps) {
+  const {
+    devices,
+    loading: devicesLoading,
+    error: devicesError,
+    isTauri,
+    refresh: refreshDevices,
+  } = devicesState;
   const [sessionPath, setSessionPath] = useState("");
   const [info, setInfo] = useState<SessionInfoResult | null>(null);
   const [verified, setVerified] = useState<LoadSessionResult | null>(null);
@@ -102,8 +109,10 @@ export function Dashboard({ onNavigate, sourceProps }: DashboardProps) {
         <ul className="safety-list">
           <li><strong>Read-only sources:</strong> drives and images are opened read-only; nothing is ever written to them.</li>
           <li>
-            <strong>New-file destinations:</strong> every output (recovered file, image, map,
-            report, session) must not exist yet and must not collide with the source.
+            <strong>New-file destinations:</strong> recovered files, images and maps are created
+            new and refused on collision with the source; reports are appended atomically, and
+            sessions are saved atomically (a prior session file at the same path is replaced) —
+            but no output is ever written onto the source.
           </li>
           <li>
             <strong>Verified sessions:</strong> a session is trusted only after{" "}
@@ -142,7 +151,14 @@ export function Dashboard({ onNavigate, sourceProps }: DashboardProps) {
               </button>
             </div>
             <p className="mt">Verify against the source it will be used with:</p>
-            <SourcePicker idPrefix="dash" {...sourceProps} devices={devices} />
+            <SourcePicker
+              idPrefix="dash"
+              {...sourceProps}
+              devices={devices}
+              devicesLoading={devicesLoading}
+              devicesError={devicesError}
+              onRefreshDevices={() => void refreshDevices()}
+            />
             <button
               type="button"
               className="primary"
