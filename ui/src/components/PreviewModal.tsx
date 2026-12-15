@@ -1,4 +1,6 @@
+import { useEffect } from "react";
 import { formatBytes, type PreviewResultInfo } from "../types";
+import { AccessDeniedGuidance } from "./ErrorGuidance";
 
 interface PreviewModalProps {
   title: string;
@@ -7,6 +9,8 @@ interface PreviewModalProps {
   error: string | null;
   result: PreviewResultInfo | null;
   onClose: () => void;
+  onSwitchToImage?: () => void;
+  onOpenHelp?: () => void;
 }
 
 /**
@@ -20,7 +24,16 @@ export function PreviewModal({
   error,
   result,
   onClose,
+  onSwitchToImage,
+  onOpenHelp,
 }: PreviewModalProps) {
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") onClose();
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
   const showUnverified = unverified || (result?.confidence.toLowerCase() ?? "") !== "live";
   return (
     <div
@@ -37,7 +50,7 @@ export function PreviewModal({
           <p className="panel-title" style={{ margin: 0 }}>
             Preview: <span className="mono">{title}</span>
           </p>
-          <button type="button" onClick={onClose}>
+          <button type="button" autoFocus onClick={onClose}>
             Close
           </button>
         </div>
@@ -49,6 +62,13 @@ export function PreviewModal({
         </p>
         {loading && <p className="loading">Loading preview…</p>}
         {!loading && error && <p className="error">Error: {error}</p>}
+        {!loading && error && (
+          <AccessDeniedGuidance
+            error={error}
+            onSwitchToImage={onSwitchToImage}
+            onOpenHelp={onOpenHelp}
+          />
+        )}
         {!loading && !error && result && result.kind === "image" && (
           <img src={`data:${result.mime};base64,${result.dataBase64}`} alt={title} />
         )}

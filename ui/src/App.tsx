@@ -120,10 +120,23 @@ export function App() {
             sourceProps={sourceProps}
             devicesState={devicesState}
             onScanComplete={handleScanComplete}
+            onOpenHelp={() => setScreen("Help")}
           />
         )}
-        {screen === "Image" && <Image sourceProps={sourceProps} devicesState={devicesState} />}
-        {screen === "Carve" && <Carve sourceProps={sourceProps} devicesState={devicesState} />}
+        {screen === "Image" && (
+          <Image
+            sourceProps={sourceProps}
+            devicesState={devicesState}
+            onOpenHelp={() => setScreen("Help")}
+          />
+        )}
+        {screen === "Carve" && (
+          <Carve
+            sourceProps={sourceProps}
+            devicesState={devicesState}
+            onOpenHelp={() => setScreen("Help")}
+          />
+        )}
         {screen === "Results" && (
           <Results
             sourceProps={sourceProps}

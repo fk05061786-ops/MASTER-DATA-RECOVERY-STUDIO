@@ -1064,3 +1064,16 @@ code {
   border-radius: 8px;
   font-size: 13px;
 }
+
+.guidance-banner {
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--amber);
+  background: var(--amber-bg);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-top: 12px;
+}
+
+.guidance-banner .guidance-actions {
+  margin-top: 8px;
+}

@@ -11,6 +11,11 @@ export function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** True when a backend error says Windows denied raw-device access. */
+export function isAccessDeniedError(text: string): boolean {
+  return /access is denied|os error 5/i.test(text);
+}
+
 export function isWindowsPlatform(): boolean {
   return typeof navigator !== "undefined" && /Win/.test(navigator.userAgent);
 }

@@ -1,4 +1,5 @@
 import { formatBytes, type DeviceInfo, type SourceKind } from "../types";
+import { AccessDeniedGuidance } from "./ErrorGuidance";
 import { isWindowsPlatform } from "../hooks/useDevices";
 
 /** Controlled source-selection state, owned by App and shared across screens. */
@@ -102,6 +103,10 @@ export function SourcePicker(props: SourcePickerProps) {
           {!devicesLoading && devicesError && (
             <div className="source-hint">
               <p className="error">Could not list devices: {devicesError}</p>
+              <AccessDeniedGuidance
+                error={devicesError}
+                onSwitchToImage={() => onKindChange("image")}
+              />
               {onRefreshDevices && (
                 <button type="button" onClick={() => onRefreshDevices()}>
                   Retry

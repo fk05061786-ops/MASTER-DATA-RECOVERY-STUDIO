@@ -6,6 +6,7 @@ import {
   sourceReady,
   type SourceControls,
 } from "../components/SourcePicker";
+import { AccessDeniedGuidance } from "../components/ErrorGuidance";
 import { errorText, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { formatBytes, selectionFields, type ImageResultInfo } from "../types";
@@ -13,9 +14,10 @@ import { formatBytes, selectionFields, type ImageResultInfo } from "../types";
 interface ImageProps {
   sourceProps: SourceControls;
   devicesState: DevicesState;
+  onOpenHelp?: () => void;
 }
 
-export function Image({ sourceProps, devicesState }: ImageProps) {
+export function Image({ sourceProps, devicesState, onOpenHelp }: ImageProps) {
   const {
     devices,
     loading: devicesLoading,
@@ -176,6 +178,11 @@ export function Image({ sourceProps, devicesState }: ImageProps) {
           )}
           {running && !progress && <p className="loading">Waiting for engine progress…</p>}
           {error && <p className="error">Error: {error}</p>}
+          <AccessDeniedGuidance
+            error={error}
+            onSwitchToImage={() => sourceProps.onKindChange("image")}
+            onOpenHelp={onOpenHelp}
+          />
           {!running && !error && !result && (
             <p className="empty-state">
               No imaging run yet. Configure the source and output, then start imaging — bad

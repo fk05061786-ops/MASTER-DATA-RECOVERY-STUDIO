@@ -8,8 +8,9 @@ import {
   sourceReady,
   type SourceControls,
 } from "../components/SourcePicker";
+import { AccessDeniedGuidance } from "../components/ErrorGuidance";
 import { PreviewModal } from "../components/PreviewModal";
-import { errorText, type DevicesState } from "../hooks/useDevices";
+import { errorText, isAccessDeniedError, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { dedupeName, entryName, joinPath, sanitizeFileName } from "../lib/paths";
 import { loadPrefs } from "../lib/prefs";
@@ -544,6 +545,11 @@ export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: Resu
                   : ""}
               </p>
             )}
+            <AccessDeniedGuidance
+              error={opLog.find((l) => !l.ok && isAccessDeniedError(l.message))?.message ?? null}
+              onSwitchToImage={() => sourceProps.onKindChange("image")}
+              onOpenHelp={() => onNavigate("Help")}
+            />
             {opLog.length > 0 && (
               <ul className="op-log">
                 {opLog.map((l, idx) => (
@@ -601,6 +607,11 @@ export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: Resu
                   )}
                 </p>
                 {sessionError && <p className="error">Error: {sessionError}</p>}
+                <AccessDeniedGuidance
+                  error={sessionError}
+                  onSwitchToImage={() => sourceProps.onKindChange("image")}
+                  onOpenHelp={() => onNavigate("Help")}
+                />
                 {sessionBusy && progress && (
                   <p aria-live="polite">
                     {progress.stage}: {progress.done}
@@ -740,6 +751,8 @@ export function Results({ sourceProps, devicesState, scanCtx, onNavigate }: Resu
           error={previewError}
           result={previewResult}
           onClose={() => setPreviewTitle(null)}
+          onSwitchToImage={() => sourceProps.onKindChange("image")}
+          onOpenHelp={() => onNavigate("Help")}
         />
       )}
     </section>

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Screen } from "../components/Sidebar";
 import { SourcePicker, sourceReady, type SourceControls } from "../components/SourcePicker";
+import { AccessDeniedGuidance } from "../components/ErrorGuidance";
 import { errorText, type DevicesState } from "../hooks/useDevices";
 import { formatBytes, selectionFields, type LoadSessionResult, type SessionInfoResult } from "../types";
 
@@ -172,6 +173,11 @@ export function Dashboard({ onNavigate, sourceProps, devicesState }: DashboardPr
               {busyAction === "verified" ? "Verifying…" : "Load & verify against source"}
             </button>
             {error && <p className="error">Error: {error}</p>}
+            <AccessDeniedGuidance
+              error={error}
+              onSwitchToImage={() => sourceProps.onKindChange("image")}
+              onOpenHelp={() => onNavigate("Help")}
+            />
             {info && (
               <p>
                 <span className="pill">INFO — SOURCE NOT VERIFIED</span>{" "}

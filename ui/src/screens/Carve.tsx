@@ -6,6 +6,7 @@ import {
   sourceReady,
   type SourceControls,
 } from "../components/SourcePicker";
+import { AccessDeniedGuidance } from "../components/ErrorGuidance";
 import { PreviewModal } from "../components/PreviewModal";
 import { errorText, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
@@ -23,12 +24,13 @@ import {
 interface CarveProps {
   sourceProps: SourceControls;
   devicesState: DevicesState;
+  onOpenHelp?: () => void;
 }
 
 const KINDS = ["png", "jpeg", "pdf"] as const;
 type CarveKindFilter = (typeof KINDS)[number];
 
-export function Carve({ sourceProps, devicesState }: CarveProps) {
+export function Carve({ sourceProps, devicesState, onOpenHelp }: CarveProps) {
   const {
     devices,
     loading: devicesLoading,
@@ -240,6 +242,11 @@ export function Carve({ sourceProps, devicesState }: CarveProps) {
             </div>
           )}
           {error && <p className="error">Error: {error}</p>}
+          <AccessDeniedGuidance
+            error={error}
+            onSwitchToImage={() => sourceProps.onKindChange("image")}
+            onOpenHelp={onOpenHelp}
+          />
 
           <h3>Extract selected hit</h3>
           <p>
@@ -306,6 +313,11 @@ export function Carve({ sourceProps, devicesState }: CarveProps) {
             </button>
           </p>
           {extractError && <p className="error">Error: {extractError}</p>}
+          <AccessDeniedGuidance
+            error={extractError}
+            onSwitchToImage={() => sourceProps.onKindChange("image")}
+            onOpenHelp={onOpenHelp}
+          />
           {extractResult && (
             <p>
               Wrote <span className="mono">{formatBytes(extractResult.bytesWritten)}</span> (
@@ -379,6 +391,8 @@ export function Carve({ sourceProps, devicesState }: CarveProps) {
           error={previewError}
           result={previewResult}
           onClose={() => setPreviewTitle(null)}
+          onSwitchToImage={() => sourceProps.onKindChange("image")}
+          onOpenHelp={onOpenHelp}
         />
       )}
     </section>

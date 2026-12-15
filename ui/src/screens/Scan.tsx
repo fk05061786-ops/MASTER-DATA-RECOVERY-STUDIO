@@ -6,6 +6,7 @@ import {
   sourceReady,
   type SourceControls,
 } from "../components/SourcePicker";
+import { AccessDeniedGuidance } from "../components/ErrorGuidance";
 import { errorText, type DevicesState } from "../hooks/useDevices";
 import { useOperation } from "../hooks/useOperation";
 import { formatBytes, selectionFields, type ScanResultInfo } from "../types";
@@ -13,13 +14,14 @@ import { formatBytes, selectionFields, type ScanResultInfo } from "../types";
 interface ScanProps {
   sourceProps: SourceControls;
   devicesState: DevicesState;
+  onOpenHelp?: () => void;
   onScanComplete: (
     selection: { kind: SourceControls["kind"]; deviceId: string; imagePath: string },
     result: ScanResultInfo,
   ) => void;
 }
 
-export function Scan({ sourceProps, devicesState, onScanComplete }: ScanProps) {
+export function Scan({ sourceProps, devicesState, onOpenHelp, onScanComplete }: ScanProps) {
   const {
     devices,
     loading: devicesLoading,
@@ -150,6 +152,11 @@ export function Scan({ sourceProps, devicesState, onScanComplete }: ScanProps) {
         </div>
       )}
       {error && <p className="error">Error: {error}</p>}
+      <AccessDeniedGuidance
+        error={error}
+        onSwitchToImage={() => sourceProps.onKindChange("image")}
+        onOpenHelp={onOpenHelp}
+      />
     </section>
   );
 }
