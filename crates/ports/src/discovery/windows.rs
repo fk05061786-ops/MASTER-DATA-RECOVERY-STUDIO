@@ -34,8 +34,7 @@ pub(crate) fn discover() -> Result<Discovery, DiscoveryError> {
         // Prefer a GENERIC_READ handle; fall back to a zero-access handle so
         // drives still enumerate for non-elevated users (see module docs).
         // Absent drives fail both opens (ERROR_FILE_NOT_FOUND) and are skipped.
-        let Some(handle) = (unsafe { open_drive(&id, GENERIC_READ) })
-            .or_else(|| unsafe { open_drive(&id, 0) })
+        let Some(handle) =\r\n            (unsafe { open_drive(&id, GENERIC_READ) }).or_else(|| unsafe { open_drive(&id, 0) })
         else {
             continue;
         };
